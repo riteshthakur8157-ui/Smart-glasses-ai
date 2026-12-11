@@ -47,6 +47,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.AiCallState
 import com.example.ai.HudMode
 import com.example.ai.configureAppCheck
 import com.example.diagnostics.EvaLogger
@@ -61,12 +62,14 @@ import com.example.ui.components.CameraBackgroundLayer
 import com.example.ui.components.ConversateModeOverlay
 import com.example.ui.components.EvaAiProjectionCard
 import com.example.ui.components.EvaCommandBar
+import com.example.ui.components.EvaSettingsOverlay
 import com.example.ui.components.HudBottomModeDock
 import com.example.ui.components.HudSideModeRail
 import com.example.ui.components.HudTopTelemetryBar
 import com.example.ui.components.QuickHubModeOverlay
 import com.example.ui.components.TelepromptModeOverlay
 import com.example.ui.components.TranslateModeOverlay
+import com.example.ui.components.EvaGlassesHudPreview
 import com.example.ui.components.VisionModeOverlay
 import com.example.ui.theme.EvaHudTheme
 import com.example.viewmodel.EvaHudViewModel
@@ -112,6 +115,9 @@ fun EvaSmartGlassesScreen(
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val firebaseStatus by viewModel.firebaseStatus.collectAsStateWithLifecycle()
+    val hasSavedApiKey by viewModel.hasSavedApiKey.collectAsStateWithLifecycle()
+    val maskedApiKeyPreview by viewModel.maskedApiKeyPreview.collectAsStateWithLifecycle()
     val voiceNotes by viewModel.voiceNotes.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val scripts by viewModel.scripts.collectAsStateWithLifecycle()
@@ -166,6 +172,7 @@ fun EvaSmartGlassesScreen(
         EvaTtsManager(
             context = context.applicationContext,
             onSpeakingStateChanged = { speaking ->
+                viewModel.setTtsSpeaking(speaking)
                 if (speaking) {
                     speechManagerRef?.pauseTemporarily()
                 } else if (!recorderManager.isRecording.value) {
@@ -183,13 +190,19 @@ fun EvaSmartGlassesScreen(
             onWakeTriggered = { viewModel.onWakeWordDetected() },
             onCommandCaptured = { cmd -> viewModel.submitEvaCommand(cmd) },
             onContinuousSpeechLine = { line -> viewModel.onContinuousSpeechCaptured(line) },
-            onPermissionRevoked = { refreshPermissions() }
+            onPermissionRevoked = { refreshPermissions() },
+            onStopVoiceRequested = { viewModel.stopAiAndVoice() }
         ).also { speechManagerRef = it }
     }
 
     val speechState by speechManager.state.collectAsStateWithLifecycle()
     val partialSpeech by speechManager.partialText.collectAsStateWithLifecycle()
     val rmsLevel by speechManager.rmsLevel.collectAsStateWithLifecycle()
+
+    // Keep speech recognizer language aligned with user settings
+    LaunchedEffect(prefs.aiConfig.speechLanguageTag) {
+        speechManager.setLanguagePreference(prefs.aiConfig.speechLanguageTag)
+    }
 
     // Lifecycle-aware foreground/background/rotation/screen-lock recovery
     DisposableEffect(lifecycleOwner, activity) {
@@ -201,7 +214,7 @@ fun EvaSmartGlassesScreen(
                     viewModel.refreshConnectivity()
                     val snap = PermissionHelper.checkSnapshot(context, activity, askedPermissions.toSet())
                     if (snap.hasMicrophone && prefs.wakeWordEnabled && !recorderManager.isRecording.value) {
-                        speechManager.startStandby()
+                        speechManager.startStandby(prefs.aiConfig.speechLanguageTag)
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
@@ -242,7 +255,7 @@ fun EvaSmartGlassesScreen(
         when {
             !uiState.permissions.hasMicrophone -> speechManager.stopAll()
             isRecording -> speechManager.pauseTemporarily()
-            prefs.wakeWordEnabled -> speechManager.startStandby()
+            prefs.wakeWordEnabled -> speechManager.startStandby(prefs.aiConfig.speechLanguageTag)
             else -> speechManager.stopAll()
         }
     }
@@ -251,7 +264,8 @@ fun EvaSmartGlassesScreen(
     LaunchedEffect(Unit) {
         viewModel.effects.collect { effect ->
             when (effect) {
-                is HudEffect.Speak -> ttsManager.speak(effect.text)
+                is HudEffect.Speak -> ttsManager.speak(effect.text, effect.languageTag)
+                is HudEffect.StopSpeaking -> ttsManager.stop()
                 is HudEffect.WakePulseHaptic -> {
                     view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 }
@@ -281,11 +295,14 @@ fun EvaSmartGlassesScreen(
         }
     }
 
-    if (uiState.activeMode != HudMode.VISION) {
+    if (uiState.activeMode != HudMode.VISION && !uiState.showSettingsSheet) {
         BackHandler {
             viewModel.selectMode(HudMode.VISION)
         }
     }
+
+    val visualState = viewModel.computeVisualState(speechState)
+    val isBusyOrSpeaking = uiState.aiState is AiCallState.Loading || uiState.isTtsSpeaking
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpanded = maxWidth >= 840.dp
@@ -336,6 +353,12 @@ fun EvaSmartGlassesScreen(
                     wakePulseActive = uiState.wakePulseActive,
                     isOnline = uiState.isOnline,
                     hasMicPermission = uiState.permissions.hasMicrophone,
+                    visualState = visualState,
+                    activeModelId = prefs.aiConfig.activeModelId,
+                    cameraSensorState = uiState.cameraSensorState,
+                    apiConnectionState = uiState.apiConnectionStatus.state,
+                    isHudPreviewMode = uiState.isHudPreviewMode,
+                    onToggleHudPreviewMode = { viewModel.toggleHudPreviewMode() },
                     onToggleTts = {
                         val next = !prefs.ttsEnabled
                         viewModel.setTtsEnabled(next)
@@ -353,8 +376,25 @@ fun EvaSmartGlassesScreen(
                                 PermissionHelper.openAppSettings(context)
                         }
                     },
+                    onOpenSettings = viewModel::openSettings,
                     modifier = Modifier.widthIn(max = 680.dp)
                 )
+
+                if (uiState.isHudPreviewMode) {
+                    EvaGlassesHudPreview(
+                        speechState = speechState,
+                        rmsLevel = rmsLevel,
+                        isOnline = uiState.isOnline,
+                        visualState = visualState,
+                        aiState = uiState.aiState,
+                        lastResponse = uiState.lastResponse,
+                        statusBanner = uiState.statusBanner,
+                        lastNavigationDestination = uiState.lastNavigationDestination,
+                        onToggleCompanionMode = { viewModel.toggleHudPreviewMode(false) },
+                        onOpenSettings = viewModel::openSettings,
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                } else {
 
                 Column(
                     modifier = Modifier
@@ -369,9 +409,16 @@ fun EvaSmartGlassesScreen(
                             aiState = uiState.aiState,
                             lastResponse = uiState.lastResponse,
                             statusBanner = uiState.statusBanner,
+                            isTtsSpeaking = uiState.isTtsSpeaking,
+                            askEvaHistory = uiState.askEvaHistory,
+                            showAskHistory = uiState.showAskHistory,
                             onClear = viewModel::clearHudProjection,
                             onRetry = viewModel::retryLastCommand,
-                            onDismissError = viewModel::dismissError
+                            onDismissError = viewModel::dismissError,
+                            onStopAiAndVoice = viewModel::stopAiAndVoice,
+                            onCloseAskHistory = { viewModel.toggleAskHistory(false) },
+                            onClearAskHistory = viewModel::clearAskHistory,
+                            onOpenSettings = viewModel::openSettings
                         )
                     } else {
                         Spacer(modifier = Modifier.height(4.dp))
@@ -423,7 +470,7 @@ fun EvaSmartGlassesScreen(
                                 onTriggerVoiceTranslate = {
                                     when (uiState.permissions.microphone) {
                                         PermissionGrantStatus.GRANTED ->
-                                            speechManager.startDirectCommandCapture()
+                                            speechManager.startDirectCommandCapture(prefs.aiConfig.speechLanguageTag)
                                         PermissionGrantStatus.DENIED -> {
                                             askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
                                             permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
@@ -507,12 +554,15 @@ fun EvaSmartGlassesScreen(
                         partialSpeech = partialSpeech,
                         isListeningDirect = speechState == SpeechListeningState.DIRECT_COMMAND ||
                             speechState == SpeechListeningState.WAKE_ARMED,
+                        isBusyOrSpeaking = isBusyOrSpeaking,
+                        hasChatHistory = uiState.askEvaHistory.isNotEmpty(),
+                        showChatHistory = uiState.showAskHistory,
                         onTapVoiceOrb = {
                             when (uiState.permissions.microphone) {
                                 PermissionGrantStatus.GRANTED -> {
                                     ttsManager.stop()
                                     viewModel.onWakeWordDetected()
-                                    speechManager.startDirectCommandCapture()
+                                    speechManager.startDirectCommandCapture(prefs.aiConfig.speechLanguageTag)
                                 }
                                 PermissionGrantStatus.DENIED -> {
                                     askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
@@ -522,9 +572,12 @@ fun EvaSmartGlassesScreen(
                                     PermissionHelper.openAppSettings(context)
                             }
                         },
-                        onSubmitTextCommand = { cmd -> viewModel.submitEvaCommand(cmd) }
+                        onSubmitTextCommand = { cmd -> viewModel.submitEvaCommand(cmd) },
+                        onStopResponse = viewModel::stopAiAndVoice,
+                        onToggleChatHistory = { viewModel.toggleAskHistory() }
                     )
                 }
+            }
 
                 if (!isExpanded) {
                     HudBottomModeDock(
@@ -534,6 +587,34 @@ fun EvaSmartGlassesScreen(
                     )
                 }
             }
+        }
+
+        // Layer 4: Dedicated EVA AI Settings & System Status Overlay
+        if (uiState.showSettingsSheet) {
+            EvaSettingsOverlay(
+                aiConfig = prefs.aiConfig,
+                firebaseStatus = firebaseStatus,
+                connectionStatus = uiState.apiConnectionStatus,
+                diagnostics = uiState.systemDiagnostics,
+                hasSavedApiKey = hasSavedApiKey,
+                maskedApiKeyPreview = maskedApiKeyPreview,
+                autoScanEnabled = uiState.autoVisionScan,
+                cameraSensorState = uiState.cameraSensorState,
+                isOnline = uiState.isOnline,
+                onSelectProvider = viewModel::setAiProvider,
+                onSelectModel = viewModel::setModelForProvider,
+                onSaveApiKey = viewModel::saveDeveloperApiKey,
+                onRemoveApiKey = viewModel::removeDeveloperApiKey,
+                onTestConnection = viewModel::testApiConnection,
+                onClearConfiguration = viewModel::clearAllApiConfiguration,
+                onSetTemperature = viewModel::setTemperature,
+                onSetMaxOutputTokens = viewModel::setMaxOutputTokens,
+                onSetTimeoutSeconds = viewModel::setTimeoutSeconds,
+                onSetRetryCount = viewModel::setRetryCount,
+                onSetAutoScanIntervalSec = viewModel::setAutoScanIntervalSec,
+                onSetSpeechLanguageTag = viewModel::setSpeechLanguageTag,
+                onClose = viewModel::closeSettings
+            )
         }
     }
 }

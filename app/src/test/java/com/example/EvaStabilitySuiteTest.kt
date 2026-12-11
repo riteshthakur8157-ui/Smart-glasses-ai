@@ -216,6 +216,9 @@ class EvaStabilitySuiteTest {
     fun `gemini request timeout sets error state without crashing`() {
         fakeAi.mode = FakeMode.TIMEOUT
         val vm = createViewModel()
+        vm.updatePermissions(HudPermissionSnapshot(camera = PermissionGrantStatus.GRANTED))
+        vm.updateCameraSensorState(CameraSensorState.ACTIVE)
+        vm.cameraFrameHolder.attachProvider { Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888) }
 
         vm.submitEvaCommand("Identify object")
         awaitCondition { vm.uiState.value.aiState is AiCallState.Error }
@@ -234,6 +237,9 @@ class EvaStabilitySuiteTest {
     fun `invalid AI response transitions cleanly to error state`() {
         fakeAi.mode = FakeMode.INVALID_JSON
         val vm = createViewModel()
+        vm.updatePermissions(HudPermissionSnapshot(camera = PermissionGrantStatus.GRANTED))
+        vm.updateCameraSensorState(CameraSensorState.ACTIVE)
+        vm.cameraFrameHolder.attachProvider { Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888) }
 
         vm.submitEvaCommand("Scan desk")
         awaitCondition { vm.uiState.value.aiState is AiCallState.Error }
@@ -359,6 +365,9 @@ class EvaStabilitySuiteTest {
     fun `unknown exception wrapping network error surfaces readable message and retries cleanly`() {
         fakeAi.mode = FakeMode.UNKNOWN_NETWORK_ERROR
         val vm = createViewModel()
+        vm.updatePermissions(HudPermissionSnapshot(camera = PermissionGrantStatus.GRANTED))
+        vm.updateCameraSensorState(CameraSensorState.ACTIVE)
+        vm.cameraFrameHolder.attachProvider { Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888) }
 
         vm.submitEvaCommand("Identify object in front of me", forceCaptureCamera = true)
         awaitCondition { vm.uiState.value.aiState is AiCallState.Error }
@@ -394,7 +403,8 @@ class EvaStabilitySuiteTest {
             userPrompt: String,
             activeMode: HudMode,
             cameraFrame: Bitmap?,
-            extraContext: String
+            extraContext: String,
+            config: com.example.ai.AiTuningConfig
         ): EvaHudResponse {
             queryCount++
             if (artificialDelayMs > 0L) delay(artificialDelayMs)
@@ -431,7 +441,10 @@ class EvaStabilitySuiteTest {
             }
         }
 
-        override suspend fun generateTelepromptScript(topic: String): Pair<String, String> =
+        override suspend fun generateTelepromptScript(
+            topic: String,
+            config: com.example.ai.AiTuningConfig
+        ): Pair<String, String> =
             "Script" to "Generated body for $topic"
     }
 

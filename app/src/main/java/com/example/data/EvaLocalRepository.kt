@@ -5,8 +5,13 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.ai.AiProviderType
+import com.example.ai.AiTuningConfig
+import com.example.ai.EvaModelCatalog
 import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -22,7 +27,9 @@ data class HudPreferences(
     val wakeWordEnabled: Boolean = true,
     val translateTargetLang: String = "English",
     val telepromptSpeed: Float = 1.0f,
-    val telepromptFontSp: Float = 20f
+    val telepromptFontSp: Float = 20f,
+    val aiConfig: AiTuningConfig = AiTuningConfig(),
+    val lastApiConnectionSuccessMs: Long? = null
 )
 
 class EvaLocalRepository(
@@ -35,6 +42,16 @@ class EvaLocalRepository(
         val TRANSLATE_TARGET = stringPreferencesKey("translate_target")
         val TELEPROMPT_SPEED = floatPreferencesKey("teleprompt_speed")
         val TELEPROMPT_FONT_SP = floatPreferencesKey("teleprompt_font_sp")
+        val AI_PROVIDER = stringPreferencesKey("ai_provider")
+        val FIREBASE_MODEL_ID = stringPreferencesKey("firebase_model_id")
+        val DEV_API_MODEL_ID = stringPreferencesKey("dev_api_model_id")
+        val AI_TEMPERATURE = floatPreferencesKey("ai_temperature")
+        val AI_MAX_TOKENS = intPreferencesKey("ai_max_tokens")
+        val AI_TIMEOUT_SEC = intPreferencesKey("ai_timeout_sec")
+        val AI_RETRY_COUNT = intPreferencesKey("ai_retry_count")
+        val AUTO_SCAN_INTERVAL_SEC = intPreferencesKey("auto_scan_interval_sec")
+        val SPEECH_LANG_TAG = stringPreferencesKey("speech_lang_tag")
+        val LAST_API_CONN_OK_MS = longPreferencesKey("last_api_conn_ok_ms")
     }
 
     private val seedMutex = Mutex()
@@ -45,12 +62,32 @@ class EvaLocalRepository(
             emit(emptyPreferences())
         }
         .map { prefs ->
+            val provider = AiProviderType.fromWire(prefs[Keys.AI_PROVIDER])
+            val fbModel = prefs[Keys.FIREBASE_MODEL_ID]
+                ?.takeIf { it.isNotBlank() }
+                ?: EvaModelCatalog.defaultModelFor(AiProviderType.FIREBASE_AI_LOGIC)
+            val devModel = prefs[Keys.DEV_API_MODEL_ID]
+                ?.takeIf { it.isNotBlank() }
+                ?: EvaModelCatalog.defaultModelFor(AiProviderType.GEMINI_DEVELOPER_API)
+
             HudPreferences(
                 ttsEnabled = prefs[Keys.TTS_ENABLED] ?: true,
                 wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
                 translateTargetLang = prefs[Keys.TRANSLATE_TARGET] ?: "English",
                 telepromptSpeed = (prefs[Keys.TELEPROMPT_SPEED] ?: 1.0f).coerceIn(0.4f, 3.0f),
-                telepromptFontSp = (prefs[Keys.TELEPROMPT_FONT_SP] ?: 20f).coerceIn(14f, 32f)
+                telepromptFontSp = (prefs[Keys.TELEPROMPT_FONT_SP] ?: 20f).coerceIn(14f, 32f),
+                aiConfig = AiTuningConfig(
+                    provider = provider,
+                    firebaseModelId = fbModel,
+                    developerApiModelId = devModel,
+                    temperature = (prefs[Keys.AI_TEMPERATURE] ?: 0.4f).coerceIn(0.0f, 2.0f),
+                    maxOutputTokens = (prefs[Keys.AI_MAX_TOKENS] ?: 4096).coerceIn(512, 8192),
+                    timeoutSeconds = (prefs[Keys.AI_TIMEOUT_SEC] ?: 25).coerceIn(10, 60),
+                    retryCount = (prefs[Keys.AI_RETRY_COUNT] ?: 1).coerceIn(0, 3),
+                    autoScanIntervalSec = (prefs[Keys.AUTO_SCAN_INTERVAL_SEC] ?: 4).coerceIn(3, 10),
+                    speechLanguageTag = prefs[Keys.SPEECH_LANG_TAG] ?: "auto"
+                ),
+                lastApiConnectionSuccessMs = prefs[Keys.LAST_API_CONN_OK_MS]?.takeIf { it > 0L }
             )
         }
 
@@ -184,6 +221,64 @@ class EvaLocalRepository(
 
     suspend fun setTelepromptFontSp(sizeSp: Float) {
         safePrefWrite("set_teleprompt_font_sp") { it[Keys.TELEPROMPT_FONT_SP] = sizeSp.coerceIn(14f, 32f) }
+    }
+
+    suspend fun setAiProvider(provider: AiProviderType) {
+        safePrefWrite("set_ai_provider") { it[Keys.AI_PROVIDER] = provider.wireId }
+    }
+
+    suspend fun setModelForProvider(provider: AiProviderType, modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        safePrefWrite("set_ai_model") {
+            when (provider) {
+                AiProviderType.FIREBASE_AI_LOGIC -> it[Keys.FIREBASE_MODEL_ID] = clean
+                AiProviderType.GEMINI_DEVELOPER_API -> it[Keys.DEV_API_MODEL_ID] = clean
+            }
+        }
+    }
+
+    suspend fun setTemperature(temp: Float) {
+        safePrefWrite("set_ai_temperature") { it[Keys.AI_TEMPERATURE] = temp.coerceIn(0.0f, 2.0f) }
+    }
+
+    suspend fun setMaxOutputTokens(tokens: Int) {
+        safePrefWrite("set_ai_max_tokens") { it[Keys.AI_MAX_TOKENS] = tokens.coerceIn(512, 8192) }
+    }
+
+    suspend fun setTimeoutSeconds(seconds: Int) {
+        safePrefWrite("set_ai_timeout") { it[Keys.AI_TIMEOUT_SEC] = seconds.coerceIn(10, 60) }
+    }
+
+    suspend fun setRetryCount(retries: Int) {
+        safePrefWrite("set_ai_retry") { it[Keys.AI_RETRY_COUNT] = retries.coerceIn(0, 3) }
+    }
+
+    suspend fun setAutoScanIntervalSec(seconds: Int) {
+        safePrefWrite("set_auto_scan_interval") { it[Keys.AUTO_SCAN_INTERVAL_SEC] = seconds.coerceIn(3, 10) }
+    }
+
+    suspend fun setSpeechLanguageTag(tag: String) {
+        safePrefWrite("set_speech_lang") { it[Keys.SPEECH_LANG_TAG] = tag.trim().ifBlank { "auto" } }
+    }
+
+    suspend fun recordApiConnectionSuccess(timestampMs: Long) {
+        safePrefWrite("record_api_conn_ok") { it[Keys.LAST_API_CONN_OK_MS] = timestampMs }
+    }
+
+    suspend fun resetAiConfiguration() {
+        safePrefWrite("reset_ai_config") { prefs ->
+            prefs.remove(Keys.AI_PROVIDER)
+            prefs.remove(Keys.FIREBASE_MODEL_ID)
+            prefs.remove(Keys.DEV_API_MODEL_ID)
+            prefs.remove(Keys.AI_TEMPERATURE)
+            prefs.remove(Keys.AI_MAX_TOKENS)
+            prefs.remove(Keys.AI_TIMEOUT_SEC)
+            prefs.remove(Keys.AI_RETRY_COUNT)
+            prefs.remove(Keys.AUTO_SCAN_INTERVAL_SEC)
+            prefs.remove(Keys.SPEECH_LANG_TAG)
+            prefs.remove(Keys.LAST_API_CONN_OK_MS)
+        }
     }
 
     private suspend inline fun <T> safeDbCall(op: String, block: () -> T): Result<T> {

@@ -28,15 +28,16 @@ enum class SpeechListeningState {
 
 /**
  * Wraps Android SpeechRecognizer to detect "Hey Eva", capture direct commands,
- * and stream live speech lines while deduplicating OEM double-result callbacks and
- * respecting runtime permission revocation and backgrounding.
+ * detect voice stop triggers ("stop speaking" / "band karo"), and stream live speech
+ * while deduplicating OEM double-result callbacks and respecting permissions/lifecycle.
  */
 class SpeechWakeWordManager(
     private val context: Context,
     private val onWakeTriggered: () -> Unit,
     private val onCommandCaptured: (String) -> Unit,
     private val onContinuousSpeechLine: (String) -> Unit,
-    private val onPermissionRevoked: () -> Unit = {}
+    private val onPermissionRevoked: () -> Unit = {},
+    private val onStopVoiceRequested: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
@@ -66,6 +67,19 @@ class SpeechWakeWordManager(
         Regex("(?:हे|हाय|ओके)?\\s*ईवा")
     )
 
+    private val stopVoiceCommands = setOf(
+        "stop",
+        "stop speaking",
+        "eva stop",
+        "quiet",
+        "cancel",
+        "chup",
+        "band karo",
+        "ruko",
+        "बंद करो",
+        "रुको"
+    )
+
     private val restartRunnable = Runnable {
         if (keepRunning && !isPausedExternally) {
             beginRecognitionInternal()
@@ -74,13 +88,20 @@ class SpeechWakeWordManager(
 
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
+    fun setLanguagePreference(tag: String) {
+        lastLocaleTag = when (tag.trim().lowercase()) {
+            "", "auto" -> Locale.getDefault().toLanguageTag()
+            else -> tag.trim()
+        }
+    }
+
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun startStandby(localeTag: String = Locale.getDefault().toLanguageTag()) {
+    fun startStandby(localeTag: String = lastLocaleTag) {
         mainHandler.post {
-            lastLocaleTag = localeTag
+            setLanguagePreference(localeTag)
             if (!hasMicPermission()) {
                 keepRunning = false
                 _state.value = SpeechListeningState.IDLE
@@ -100,8 +121,9 @@ class SpeechWakeWordManager(
         }
     }
 
-    fun startDirectCommandCapture() {
+    fun startDirectCommandCapture(localeTag: String = lastLocaleTag) {
         mainHandler.post {
+            setLanguagePreference(localeTag)
             if (!hasMicPermission()) {
                 keepRunning = false
                 _state.value = SpeechListeningState.IDLE
@@ -316,6 +338,7 @@ class SpeechWakeWordManager(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lastLocaleTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lastLocaleTag)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
         runCatching { sr.startListening(intent) }.onFailure { err ->
@@ -325,6 +348,14 @@ class SpeechWakeWordManager(
     }
 
     private fun handleFinalTranscript(transcript: String) {
+        val cleanedNormalized = stripWakeWord(transcript).lowercase().trim()
+        if (cleanedNormalized in stopVoiceCommands || transcript.lowercase().trim() in stopVoiceCommands) {
+            awaitNextAsCommand = false
+            isDirectCapture = false
+            onStopVoiceRequested()
+            return
+        }
+
         if (isDirectCapture || awaitNextAsCommand) {
             awaitNextAsCommand = false
             isDirectCapture = false
@@ -340,7 +371,11 @@ class SpeechWakeWordManager(
                 .trimStart(',', ' ', '.', '!', '?', ':', '-')
                 .trim()
             if (afterWake.isNotEmpty()) {
-                onCommandCaptured(afterWake)
+                if (afterWake.lowercase() in stopVoiceCommands) {
+                    onStopVoiceRequested()
+                } else {
+                    onCommandCaptured(afterWake)
+                }
             } else {
                 awaitNextAsCommand = true
                 _state.value = SpeechListeningState.WAKE_ARMED

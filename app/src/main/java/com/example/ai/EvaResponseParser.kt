@@ -51,6 +51,7 @@ object EvaResponseParser {
                     hudLines = safeLines,
                     deviceAction = DeviceAction(DeviceActionType.NONE, ""),
                     spokenReply = safeLines.first(),
+                    visionDetails = null,
                     isRecoveredFallback = true
                 )
             }
@@ -91,12 +92,15 @@ object EvaResponseParser {
             .trim()
             .ifBlank { fallbackMode.apiName }
 
+        val visionDetails = parseVisionDetails(root.optJSONObject("vision_details"))
+
         val objectLabel = if (root.isNull("object_label")) {
-            null
+            visionDetails?.mainObject
         } else {
             root.optString("object_label")
                 .trim()
                 .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                ?: visionDetails?.mainObject
         }
 
         val bbox = if (root.isNull("bounding_box")) {
@@ -140,12 +144,11 @@ object EvaResponseParser {
             if (it.equals("null", ignoreCase = true)) "" else it
         }
 
-        val finalLines = if (hudLines.isNotEmpty()) {
-            hudLines
-        } else if (spokenReply.isNotBlank()) {
-            listOf(spokenReply.take(80))
-        } else {
-            throw EvaInvalidResponseException("Eva AI response lacked readable HUD content.")
+        val finalLines = when {
+            hudLines.isNotEmpty() -> hudLines
+            visionDetails?.description?.isNotBlank() == true -> listOf(visionDetails.description.take(96))
+            spokenReply.isNotBlank() -> listOf(spokenReply.take(80))
+            else -> throw EvaInvalidResponseException("Eva AI response lacked readable HUD content.")
         }
 
         return EvaHudResponse(
@@ -156,7 +159,40 @@ object EvaResponseParser {
             hudLines = finalLines,
             deviceAction = DeviceAction(type = actionType, payload = actionPayload),
             spokenReply = spokenReply,
+            visionDetails = visionDetails?.takeIf { it.hasAnyContent() },
             isRecoveredFallback = recovered
+        )
+    }
+
+    private fun parseVisionDetails(obj: JSONObject?): VisionStructuredInfo? {
+        if (obj == null) return null
+
+        fun cleanStr(key: String): String? {
+            if (obj.isNull(key)) return null
+            val v = obj.optString(key, "").trim()
+            return v.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        }
+
+        val othersArr = obj.optJSONArray("other_objects")
+        val others = buildList {
+            if (othersArr != null) {
+                for (i in 0 until minOf(othersArr.length(), 6)) {
+                    val item = othersArr.optString(i).trim()
+                    if (item.isNotBlank() && !item.equals("null", ignoreCase = true)) {
+                        add(item.take(40))
+                    }
+                }
+            }
+        }
+
+        return VisionStructuredInfo(
+            mainObject = cleanStr("main_object")?.take(48),
+            otherObjects = others,
+            description = cleanStr("description")?.take(140),
+            position = cleanStr("position")?.take(48),
+            visibleText = cleanStr("visible_text")?.take(180),
+            scene = cleanStr("scene")?.take(80),
+            safety = cleanStr("safety")?.take(120)
         )
     }
 

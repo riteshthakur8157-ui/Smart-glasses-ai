@@ -20,6 +20,9 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    buildConfigField("String", "FIREBASE_BOM_VERSION", "\"${libs.versions.firebaseBom.get()}\"")
+    buildConfigField("String", "CAMERAX_VERSION", "\"${libs.versions.cameraCore.get()}\"")
+    buildConfigField("String", "ROOM_VERSION", "\"${libs.versions.roomRuntime.get()}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

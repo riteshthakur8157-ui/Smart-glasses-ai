@@ -23,6 +23,15 @@ enum class HudMode(val apiName: String, val displayLabel: String) {
     }
 }
 
+enum class HudVisualState(val label: String) {
+    LISTENING("LISTENING"),
+    SCANNING("SCANNING"),
+    THINKING("THINKING"),
+    SPEAKING("SPEAKING"),
+    ERROR("ERROR"),
+    OFFLINE("OFFLINE")
+}
+
 enum class DeviceActionType(val wireValue: String) {
     SAVE_NOTE("save_note"),
     START_RECORDING("start_recording"),
@@ -92,6 +101,25 @@ data class NormalizedBoundingBox(
     }
 }
 
+data class VisionStructuredInfo(
+    val mainObject: String? = null,
+    val otherObjects: List<String> = emptyList(),
+    val description: String? = null,
+    val position: String? = null,
+    val visibleText: String? = null,
+    val scene: String? = null,
+    val safety: String? = null
+) {
+    fun hasAnyContent(): Boolean =
+        !mainObject.isNullOrBlank() ||
+            otherObjects.isNotEmpty() ||
+            !description.isNullOrBlank() ||
+            !position.isNullOrBlank() ||
+            !visibleText.isNullOrBlank() ||
+            !scene.isNullOrBlank() ||
+            !safety.isNullOrBlank()
+}
+
 data class EvaHudResponse(
     val responseId: Long = responseIdGenerator.getAndIncrement(),
     val mode: String,
@@ -101,16 +129,36 @@ data class EvaHudResponse(
     val hudLines: List<String>,
     val deviceAction: DeviceAction,
     val spokenReply: String,
+    val visionDetails: VisionStructuredInfo? = null,
     val isRecoveredFallback: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+data class AskEvaMessage(
+    val id: Long = responseIdGenerator.getAndIncrement(),
+    val isUser: Boolean,
+    val text: String,
+    val attachedCamera: Boolean = false,
+    val structuredResponse: EvaHudResponse? = null,
+    val isError: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
 sealed interface AiCallState {
     data object Idle : AiCallState
-    data class Loading(val statusLabel: String) : AiCallState
+    data class Loading(val statusLabel: String, val isVisionScan: Boolean = false) : AiCallState
     data class Success(val response: EvaHudResponse) : AiCallState
     data class Error(val message: String, val isOffline: Boolean = false) : AiCallState
 }
 
 class EvaInvalidResponseException(message: String, cause: Throwable? = null) : Exception(message, cause)
 class EvaOfflineException(message: String = "Internet unavailable. Offline tools remain active.") : Exception(message)
+class EvaMissingApiKeyException(
+    message: String = "Gemini Developer API key not configured. Open EVA Settings to enter and save your API key."
+) : Exception(message)
+
+class EvaDeveloperApiException(
+    val httpStatus: Int,
+    override val message: String,
+    val isTransient: Boolean
+) : Exception(message)

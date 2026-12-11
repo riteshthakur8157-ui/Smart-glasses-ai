@@ -1,7 +1,9 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
 import android.view.ViewGroup
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -33,6 +35,9 @@ import com.example.diagnostics.EvaLogger
 import com.example.hardware.CameraFrameHolder
 import com.example.ui.theme.HudNeonGreen
 import com.example.ui.theme.HudVoidBlack
+import kotlinx.coroutines.CompletableDeferred
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 
 enum class CameraSensorState {
     ACTIVE,
@@ -71,6 +76,9 @@ fun CameraBackgroundLayer(
             DisposableEffect(lifecycleOwner, previewView, hasCameraPermission) {
                 var disposed = false
                 var boundProvider: ProcessCameraProvider? = null
+                val analysisExecutor = Executors.newSingleThreadExecutor()
+                val pendingCapture = AtomicReference<CompletableDeferred<Bitmap?>?>(null)
+
                 cameraFrameHolder.attachProvider {
                     if (previewView.isAttachedToWindow && previewView.width > 0 && previewView.height > 0) {
                         previewView.bitmap
@@ -78,9 +86,15 @@ fun CameraBackgroundLayer(
                         null
                     }
                 }
+                cameraFrameHolder.attachRotatedAnalysisProvider {
+                    val deferred = CompletableDeferred<Bitmap?>()
+                    val previous = pendingCapture.getAndSet(deferred)
+                    previous?.cancel()
+                    deferred.await()
+                }
 
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-                val executor = ContextCompat.getMainExecutor(context)
+                val mainExecutor = ContextCompat.getMainExecutor(context)
                 cameraProviderFuture.addListener({
                     if (disposed) return@addListener
                     val currentState = lifecycleOwner.lifecycle.currentState
@@ -92,6 +106,37 @@ fun CameraBackgroundLayer(
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
+                        val imageAnalysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                            .build()
+                        imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                            try {
+                                val waiter = pendingCapture.getAndSet(null)
+                                if (waiter != null && waiter.isActive) {
+                                    val raw = runCatching { imageProxy.toBitmap() }.getOrNull()
+                                    val processed = if (raw != null) {
+                                        val rotated = CameraFrameHolder.rotateAndCompressFrame(
+                                            source = raw,
+                                            rotationDegrees = imageProxy.imageInfo.rotationDegrees,
+                                            maxDimension = CameraFrameHolder.DEFAULT_VISION_MAX_DIM
+                                        )
+                                        if (rotated !== raw && !raw.isRecycled) {
+                                            raw.recycle()
+                                        }
+                                        rotated
+                                    } else {
+                                        null
+                                    }
+                                    waiter.complete(processed)
+                                }
+                            } catch (t: Throwable) {
+                                EvaLogger.warn("CAM", "analyzer_frame_error", throwable = t)
+                            } finally {
+                                imageProxy.close()
+                            }
+                        }
+
                         val selector = when {
                             cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) ->
                                 CameraSelector.DEFAULT_BACK_CAMERA
@@ -103,30 +148,35 @@ fun CameraBackgroundLayer(
                             EvaLogger.warn("CAM", "no_camera_hardware_detected")
                             cameraAvailable = false
                             cameraFrameHolder.attachProvider(null)
+                            cameraFrameHolder.attachRotatedAnalysisProvider(null)
                             onCameraSensorStateChanged(CameraSensorState.UNAVAILABLE)
                             return@addListener
                         }
                         cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
-                        EvaLogger.info("CAM", "camerax_bound")
+                        cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
+                        EvaLogger.info("CAM", "camerax_bound_with_analysis")
                         onCameraSensorStateChanged(CameraSensorState.ACTIVE)
                     } catch (e: Exception) {
                         EvaLogger.error("CAM", "camerax_bind_failed", throwable = e)
                         cameraAvailable = false
                         cameraFrameHolder.attachProvider(null)
+                        cameraFrameHolder.attachRotatedAnalysisProvider(null)
                         onCameraSensorStateChanged(CameraSensorState.UNAVAILABLE)
                     }
-                }, executor)
+                }, mainExecutor)
 
                 onDispose {
                     disposed = true
+                    pendingCapture.getAndSet(null)?.cancel()
                     cameraFrameHolder.attachProvider(null)
+                    cameraFrameHolder.attachRotatedAnalysisProvider(null)
                     runCatching {
                         boundProvider?.unbindAll()
                             ?: if (cameraProviderFuture.isDone) cameraProviderFuture.get().unbindAll() else Unit
                     }.onFailure { err ->
                         EvaLogger.warn("CAM", "camerax_unbind_warning", throwable = err)
                     }
+                    runCatching { analysisExecutor.shutdownNow() }
                     EvaLogger.info("CAM", "camerax_released")
                 }
             }
@@ -138,6 +188,7 @@ fun CameraBackgroundLayer(
         } else {
             DisposableEffect(hasCameraPermission, cameraAvailable) {
                 cameraFrameHolder.attachProvider(null)
+                cameraFrameHolder.attachRotatedAnalysisProvider(null)
                 onCameraSensorStateChanged(
                     if (!hasCameraPermission) CameraSensorState.PERMISSION_REQUIRED
                     else CameraSensorState.UNAVAILABLE

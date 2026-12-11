@@ -47,4 +47,6 @@
     <string name="empty_notes_tip">No voice notes yet. Say \"Hey Eva, save note…\" or tap Save Note.</string>
     <string name="empty_tasks_tip">All clear. Add a task or say \"Hey Eva, remind me…\"</string>
     <string name="empty_recordings_tip">No local recordings yet. Tap Start Rec or say \"Hey Eva, start recording\".</string>
+    <string name="cd_open_settings">Open EVA AI Settings</string>
+    <string name="cd_stop_response">Stop AI processing and voice playback</string>
 </resources>

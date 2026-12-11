@@ -2,14 +2,12 @@ package com.example.ai
 
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import com.example.BuildConfig
+import com.example.diagnostics.EvaLogger
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
-
-private const val TAG = "AppCheckInit"
 
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
 private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
@@ -18,15 +16,21 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        if (!FirebaseInitManager.initializeIfNeeded(context)) {
+            FirebaseInitManager.recordAppCheckStatus(
+                configured = false,
+                providerLabel = "Unavailable (Firebase uninitialized)"
+            )
+            return
         }
+
+        val app = FirebaseApp.getInstance()
 
         if (BuildConfig.DEBUG) {
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
 
             if (!debugToken.isNullOrEmpty()) {
-                val persistenceKey = FirebaseApp.getInstance().persistenceKey
+                val persistenceKey = app.persistenceKey
                 val prefs = context.getSharedPreferences(
                     "$DEBUG_STORE_PREFIX$persistenceKey",
                     Context.MODE_PRIVATE
@@ -35,15 +39,19 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 prefs.edit()
                     .putString(DEBUG_SECRET_KEY, debugToken)
                     .commit()
-                Log.d(TAG, "App Check debug secret configured successfully.")
+                EvaLogger.info("APPCHECK", "debug_secret_persisted")
             } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
+                EvaLogger.warn("APPCHECK", "debug_token_missing_in_intent")
             }
 
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+            FirebaseAppCheck.getInstance(app).installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
-            Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            FirebaseInitManager.recordAppCheckStatus(
+                configured = true,
+                providerLabel = "DebugAppCheckProvider"
+            )
+            EvaLogger.info("APPCHECK", "debug_provider_installed")
         } else {
             val resId = context.resources.getIdentifier(
                 RECAPTCHA_SITE_KEY_RES,
@@ -53,18 +61,37 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             if (resId != 0) {
                 val siteKey = context.getString(resId)
                 if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    FirebaseAppCheck.getInstance(app).installAppCheckProviderFactory(
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
-                    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    FirebaseInitManager.recordAppCheckStatus(
+                        configured = true,
+                        providerLabel = "RecaptchaAppCheckProvider"
+                    )
+                    EvaLogger.info("APPCHECK", "recaptcha_provider_installed")
                 } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    EvaLogger.error("APPCHECK", "recaptcha_site_key_blank")
+                    FirebaseInitManager.recordAppCheckStatus(
+                        configured = false,
+                        providerLabel = "Recaptcha key blank",
+                        error = "recaptcha_site_key string is blank."
+                    )
                 }
             } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                EvaLogger.error("APPCHECK", "recaptcha_site_key_missing")
+                FirebaseInitManager.recordAppCheckStatus(
+                    configured = false,
+                    providerLabel = "Recaptcha key missing",
+                    error = "recaptcha_site_key resource missing."
+                )
             }
         }
     } catch (e: Exception) {
-        Log.e(TAG, "Failed to initialize Firebase App Check", e)
+        EvaLogger.error("APPCHECK", "install_failed", throwable = e)
+        FirebaseInitManager.recordAppCheckStatus(
+            configured = false,
+            providerLabel = "Init failed (${e::class.java.simpleName})",
+            error = e.message?.let(EvaLogger::redact) ?: "Failed to initialize Firebase App Check."
+        )
     }
 }

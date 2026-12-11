@@ -27,11 +27,14 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -44,8 +47,11 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Visibility
@@ -83,9 +89,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ai.AiCallState
+import com.example.ai.AskEvaMessage
+import com.example.ai.ConnectionCheckState
 import com.example.ai.EvaHudResponse
 import com.example.ai.HudMode
+import com.example.ai.HudVisualState
 import com.example.ai.NormalizedBoundingBox
+import com.example.ai.VisionStructuredInfo
 import com.example.hardware.SpeechListeningState
 import com.example.ui.theme.HudGlassCardBg
 import com.example.ui.theme.HudGlassChipBg
@@ -97,23 +107,29 @@ import com.example.ui.theme.HudNeonGlow
 import com.example.ui.theme.HudNeonGreen
 import com.example.ui.theme.HudNeonHairline
 import com.example.ui.theme.HudOnNeon
+import com.example.ui.theme.HudStateError
+import com.example.ui.theme.HudStateOffline
+import com.example.ui.theme.HudStateScanning
+import com.example.ui.theme.HudStateThinking
+import com.example.ui.theme.accentColor
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Even G2 monochrome dark-glass container with hairline #00FF66 border and optical corner brackets.
+ * Even G2 monochrome dark-glass container with hairline border and optical corner brackets.
  */
 @Composable
 fun HudGlassPanel(
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
+    accentColor: Color = HudNeonGreen,
     cornerRadius: Dp = 12.dp,
     contentPadding: PaddingValues = PaddingValues(14.dp),
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val borderColor = if (highlighted) HudNeonGreen else HudNeonHairline
+    val borderColor = if (highlighted) accentColor else accentColor.copy(alpha = 0.36f)
     val bgColor = if (highlighted) HudGlassElevated else HudGlassCardBg
 
     Column(
@@ -128,12 +144,11 @@ fun HudGlassPanel(
             .drawBehind {
                 val bracket = 12.dp.toPx()
                 val stroke = 2.dp.toPx()
-                val accent = HudNeonGreen.copy(alpha = if (highlighted) 0.95f else 0.65f)
-                // Top-left & bottom-right optical accents
-                drawLine(accent, Offset(0f, bracket), Offset(0f, 0f), stroke)
-                drawLine(accent, Offset(0f, 0f), Offset(bracket, 0f), stroke)
-                drawLine(accent, Offset(size.width - bracket, size.height), Offset(size.width, size.height), stroke)
-                drawLine(accent, Offset(size.width, size.height - bracket), Offset(size.width, size.height), stroke)
+                val bracketAccent = accentColor.copy(alpha = if (highlighted) 0.95f else 0.65f)
+                drawLine(bracketAccent, Offset(0f, bracket), Offset(0f, 0f), stroke)
+                drawLine(bracketAccent, Offset(0f, 0f), Offset(bracket, 0f), stroke)
+                drawLine(bracketAccent, Offset(size.width - bracket, size.height), Offset(size.width, size.height), stroke)
+                drawLine(bracketAccent, Offset(size.width, size.height - bracket), Offset(size.width, size.height), stroke)
             }
             .padding(contentPadding),
         content = content
@@ -147,11 +162,12 @@ fun HudActionChip(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     selected: Boolean = false,
+    accentColor: Color = HudNeonGreen,
     testTagName: String = ""
 ) {
-    val bg = if (selected) HudNeonGreen else HudGlassChipBg
-    val fg = if (selected) HudOnNeon else HudNeonGreen
-    val border = if (selected) HudNeonGreen else HudNeonHairline
+    val bg = if (selected) accentColor else HudGlassChipBg
+    val fg = if (selected) HudOnNeon else accentColor
+    val border = if (selected) accentColor else accentColor.copy(alpha = 0.4f)
 
     Surface(
         onClick = onClick,
@@ -188,7 +204,8 @@ fun HudActionChip(
 }
 
 /**
- * Top optical telemetry strip respecting status bar insets.
+ * Top optical telemetry strip respecting status bar insets, showing state colors,
+ * active model pill, mic/TTS controls, and Settings trigger.
  */
 @Composable
 fun HudTopTelemetryBar(
@@ -202,7 +219,14 @@ fun HudTopTelemetryBar(
     hasMicPermission: Boolean,
     onToggleTts: () -> Unit,
     onToggleWakeListening: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    visualState: HudVisualState = if (!isOnline) HudVisualState.OFFLINE else HudVisualState.SPEAKING,
+    activeModelId: String = "gemini-4-hydrogen",
+    cameraSensorState: CameraSensorState = CameraSensorState.ACTIVE,
+    apiConnectionState: ConnectionCheckState = ConnectionCheckState.NOT_TESTED,
+    isHudPreviewMode: Boolean = false,
+    onToggleHudPreviewMode: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var clockText by remember { mutableStateOf("") }
@@ -227,165 +251,281 @@ fun HudTopTelemetryBar(
         label = "pulseAlpha"
     )
 
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // Left: Brand + Clock + Battery
         Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .background(HudGlassDeep)
-                .border(1.dp, HudNeonHairline, RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = stringResource(R.string.hud_brand_title),
-                style = MaterialTheme.typography.labelLarge,
-                color = HudNeonGreen
-            )
-            Text(
-                text = "·",
-                style = MaterialTheme.typography.labelMedium,
-                color = HudNeonDim
-            )
-            Text(
-                text = clockText,
-                style = MaterialTheme.typography.labelMedium,
-                color = HudNeonBright
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Filled.BatteryStd,
-                    contentDescription = null,
-                    tint = HudNeonDim,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = "$batteryPct%",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = HudNeonDim
-                )
-            }
-        }
-
-        // Right: Wake-Word status pill + Recording badge + TTS toggle
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            if (!isOnline) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(HudGlassElevated)
-                        .border(1.dp, HudNeonDim, RoundedCornerShape(10.dp))
-                        .testTag("offline_status_badge")
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "OFFLINE",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = HudNeonBright
-                    )
-                }
-            }
-
-            if (isRecording) {
-                val mins = recordingSeconds / 60
-                val secs = recordingSeconds % 60
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(HudGlassElevated)
-                        .border(1.dp, HudNeonGreen, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.FiberManualRecord,
-                        contentDescription = null,
-                        tint = HudNeonGreen.copy(alpha = pulseAlpha),
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = String.format(Locale.US, "REC %02d:%02d", mins, secs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = HudNeonGreen
-                    )
-                }
-            }
-
-            val wakeLabel = when {
-                !hasMicPermission -> "MIC DENIED"
-                wakePulseActive -> stringResource(R.string.hud_wake_listening)
-                speechState == SpeechListeningState.DIRECT_COMMAND ||
-                    speechState == SpeechListeningState.WAKE_ARMED -> stringResource(R.string.hud_wake_listening)
-                speechState == SpeechListeningState.STANDBY_WAKE -> stringResource(R.string.hud_wake_standby)
-                else -> stringResource(R.string.hud_wake_muted)
-            }
-            val activeMic = hasMicPermission && (
-                speechState == SpeechListeningState.STANDBY_WAKE ||
-                    speechState == SpeechListeningState.WAKE_ARMED ||
-                    speechState == SpeechListeningState.DIRECT_COMMAND
-                )
-
+            // Left: Brand + Clock + Battery
             Row(
                 modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (wakePulseActive) HudNeonGlow else HudGlassDeep)
-                    .border(
-                        width = if (wakePulseActive) 1.5.dp else 1.dp,
-                        color = if (activeMic) HudNeonGreen else HudNeonHairline,
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                    .clickable(onClick = onToggleWakeListening)
-                    .testTag("wake_word_toggle")
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Icon(
-                    imageVector = if (activeMic) Icons.Filled.Mic else Icons.Filled.MicOff,
-                    contentDescription = stringResource(R.string.cd_mic_toggle),
-                    tint = if (activeMic) HudNeonGreen else HudNeonDim,
-                    modifier = Modifier.size(15.dp)
-                )
-                if (activeMic) {
-                    MiniWaveformBars(level = rmsLevel.coerceAtLeast(0.15f))
-                }
-                Text(
-                    text = wakeLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (activeMic) HudNeonGreen else HudNeonDim,
-                    maxLines = 1
-                )
-            }
-
-            IconButton(
-                onClick = onToggleTts,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(HudGlassDeep)
                     .border(1.dp, HudNeonHairline, RoundedCornerShape(10.dp))
-                    .testTag("tts_toggle_button")
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = if (ttsEnabled) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
-                    contentDescription = stringResource(R.string.cd_tts_toggle),
-                    tint = if (ttsEnabled) HudNeonGreen else HudNeonDim,
-                    modifier = Modifier.size(20.dp)
+                Text(
+                    text = stringResource(R.string.hud_brand_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = HudNeonGreen
+                )
+                Text(
+                    text = "·",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = HudNeonDim
+                )
+                Text(
+                    text = clockText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = HudNeonBright
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Filled.BatteryStd,
+                        contentDescription = null,
+                        tint = HudNeonDim,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "$batteryPct%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = HudNeonDim
+                    )
+                }
+            }
+
+            // Right: Mode Toggle + Mic toggle + TTS toggle + Settings gear
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (onToggleHudPreviewMode != null) {
+                    HudActionChip(
+                        label = if (isHudPreviewMode) "COMPANION" else "HUD PREVIEW",
+                        icon = Icons.Filled.Visibility,
+                        selected = isHudPreviewMode,
+                        onClick = onToggleHudPreviewMode,
+                        testTagName = "toggle_hud_preview_mode"
+                    )
+                }
+
+                if (!isOnline) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(HudGlassElevated)
+                            .border(1.dp, HudStateOffline, RoundedCornerShape(10.dp))
+                            .testTag("offline_status_badge")
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "OFFLINE",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = HudStateOffline
+                        )
+                    }
+                }
+
+                if (isRecording) {
+                    val mins = recordingSeconds / 60
+                    val secs = recordingSeconds % 60
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(HudGlassElevated)
+                            .border(1.dp, HudNeonGreen, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.FiberManualRecord,
+                            contentDescription = null,
+                            tint = HudNeonGreen.copy(alpha = pulseAlpha),
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = String.format(Locale.US, "REC %02d:%02d", mins, secs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = HudNeonGreen
+                        )
+                    }
+                }
+
+                val wakeLabel = when {
+                    !hasMicPermission -> "MIC DENIED"
+                    wakePulseActive -> stringResource(R.string.hud_wake_listening)
+                    speechState == SpeechListeningState.DIRECT_COMMAND ||
+                        speechState == SpeechListeningState.WAKE_ARMED -> stringResource(R.string.hud_wake_listening)
+                    speechState == SpeechListeningState.STANDBY_WAKE -> stringResource(R.string.hud_wake_standby)
+                    else -> stringResource(R.string.hud_wake_muted)
+                }
+                val activeMic = hasMicPermission && (
+                    speechState == SpeechListeningState.STANDBY_WAKE ||
+                        speechState == SpeechListeningState.WAKE_ARMED ||
+                        speechState == SpeechListeningState.DIRECT_COMMAND
+                    )
+
+                Row(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (wakePulseActive) HudNeonGlow else HudGlassDeep)
+                        .border(
+                            width = if (wakePulseActive) 1.5.dp else 1.dp,
+                            color = if (activeMic) HudNeonGreen else HudNeonHairline,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable(onClick = onToggleWakeListening)
+                        .testTag("wake_word_toggle")
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (activeMic) Icons.Filled.Mic else Icons.Filled.MicOff,
+                        contentDescription = stringResource(R.string.cd_mic_toggle),
+                        tint = if (activeMic) HudNeonGreen else HudNeonDim,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    if (activeMic) {
+                        MiniWaveformBars(level = rmsLevel.coerceAtLeast(0.15f))
+                    }
+                    Text(
+                        text = wakeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (activeMic) HudNeonGreen else HudNeonDim,
+                        maxLines = 1
+                    )
+                }
+
+                IconButton(
+                    onClick = onToggleTts,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(HudGlassDeep)
+                        .border(1.dp, HudNeonHairline, RoundedCornerShape(10.dp))
+                        .testTag("tts_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = if (ttsEnabled) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
+                        contentDescription = stringResource(R.string.cd_tts_toggle),
+                        tint = if (ttsEnabled) HudNeonGreen else HudNeonDim,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                if (onOpenSettings != null) {
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(HudGlassDeep)
+                            .border(1.dp, HudNeonHairline, RoundedCornerShape(10.dp))
+                            .testTag("hud_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = stringResource(R.string.cd_open_settings),
+                            tint = HudNeonGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Secondary compact status strip: HUD State Color Pill · Model Badge · Camera · API Connection
+        val stateColor = visualState.accentColor()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(HudGlassDeep)
+                    .border(1.dp, stateColor.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
+                    .testTag("hud_visual_state_pill")
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(stateColor)
+                )
+                Text(
+                    text = visualState.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = stateColor
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(HudGlassDeep)
+                    .border(1.dp, HudNeonHairline, RoundedCornerShape(8.dp))
+                    .testTag("hud_active_model_badge")
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = activeModelId.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = HudNeonBright,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            val camLabel = when (cameraSensorState) {
+                CameraSensorState.ACTIVE -> "CAM OK"
+                CameraSensorState.PERMISSION_REQUIRED -> "CAM DENIED"
+                CameraSensorState.UNAVAILABLE -> "CAM OFF"
+            }
+            val camColor = if (cameraSensorState == CameraSensorState.ACTIVE) HudNeonDim else HudStateThinking
+            Text(
+                text = camLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = camColor,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(HudGlassDeep)
+                    .border(1.dp, camColor.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            )
+
+            if (apiConnectionState == ConnectionCheckState.CONNECTED || apiConnectionState == ConnectionCheckState.FAILED) {
+                val apiOk = apiConnectionState == ConnectionCheckState.CONNECTED
+                val apiCol = if (apiOk) HudNeonGreen else HudStateError
+                Text(
+                    text = if (apiOk) "API OK" else "API ERR",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = apiCol,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(HudGlassDeep)
+                        .border(1.dp, apiCol.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
             }
         }
@@ -442,14 +582,11 @@ fun BoundingBoxOverlay(
             val boxW = (right - left).coerceAtLeast(32f)
             val boxH = (bottom - top).coerceAtLeast(32f)
 
-            // Translucent neon glow interior
             drawRect(
                 color = HudNeonGreen.copy(alpha = 0.08f),
                 topLeft = Offset(left, top),
                 size = androidx.compose.ui.geometry.Size(boxW, boxH)
             )
-
-            // Hairline full perimeter
             drawRect(
                 color = HudNeonGreen.copy(alpha = 0.45f),
                 topLeft = Offset(left, top),
@@ -457,34 +594,27 @@ fun BoundingBoxOverlay(
                 style = Stroke(width = 2f)
             )
 
-            // Horizontal optical scan beam inside detected bounding box
             val scanY = top + boxH * scanProgress
             drawLine(
-                color = HudNeonGreen.copy(alpha = 0.55f),
+                color = HudStateScanning.copy(alpha = 0.65f),
                 start = Offset(left, scanY),
                 end = Offset(right, scanY),
-                strokeWidth = 2f
+                strokeWidth = 2.2f
             )
 
-            // Bold Even G2 corner brackets
             val corner = minOf(boxW, boxH) * 0.22f
             val stroke = 5.5f
             val bright = HudNeonGreen
 
-            // Top-left
             drawLine(bright, Offset(left, top), Offset(left + corner, top), stroke)
             drawLine(bright, Offset(left, top), Offset(left, top + corner), stroke)
-            // Top-right
             drawLine(bright, Offset(right, top), Offset(right - corner, top), stroke)
             drawLine(bright, Offset(right, top), Offset(right, top + corner), stroke)
-            // Bottom-left
             drawLine(bright, Offset(left, bottom), Offset(left + corner, bottom), stroke)
             drawLine(bright, Offset(left, bottom), Offset(left, bottom - corner), stroke)
-            // Bottom-right
             drawLine(bright, Offset(right, bottom), Offset(right - corner, bottom), stroke)
             drawLine(bright, Offset(right, bottom), Offset(right, bottom - corner), stroke)
 
-            // Center target reticle dot
             val cx = (left + right) / 2f
             val cy = (top + bottom) / 2f
             drawCircle(color = HudNeonGreen, radius = 5f, center = Offset(cx, cy))
@@ -497,7 +627,7 @@ fun BoundingBoxOverlay(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 64.dp)
+                    .padding(top = 86.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(HudGlassElevated)
                     .border(1.5.dp, HudNeonGreen, RoundedCornerShape(6.dp))
@@ -514,7 +644,8 @@ fun BoundingBoxOverlay(
 }
 
 /**
- * Floating AI HUD projection readout card displaying Gemini's structured JSON output or live error state.
+ * Floating AI HUD projection readout card displaying Gemini's structured JSON output,
+ * structured Vision fields, Stop voice/AI controls, Ask EVA chat history, and error recovery.
  */
 @Composable
 fun EvaAiProjectionCard(
@@ -524,7 +655,14 @@ fun EvaAiProjectionCard(
     onClear: () -> Unit,
     onRetry: () -> Unit,
     onDismissError: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isTtsSpeaking: Boolean = false,
+    askEvaHistory: List<AskEvaMessage> = emptyList(),
+    showAskHistory: Boolean = false,
+    onStopAiAndVoice: () -> Unit = {},
+    onCloseAskHistory: () -> Unit = {},
+    onClearAskHistory: () -> Unit = {},
+    onOpenSettings: (() -> Unit)? = null
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -552,37 +690,60 @@ fun EvaAiProjectionCard(
             }
         }
 
+        if (showAskHistory && askEvaHistory.isNotEmpty()) {
+            AskEvaHistoryPanel(
+                history = askEvaHistory,
+                onClear = onClearAskHistory,
+                onClose = onCloseAskHistory
+            )
+        }
+
         when (aiState) {
             is AiCallState.Loading -> {
-                HudGlassPanel(highlighted = true) {
-                    Text(
-                        text = aiState.statusLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = HudNeonGreen
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = HudNeonGreen,
-                        trackColor = HudNeonHairline
-                    )
-                }
-            }
-
-            is AiCallState.Error -> {
-                HudGlassPanel(highlighted = true) {
+                val activeAccent = if (aiState.isVisionScan) HudStateScanning else HudStateThinking
+                HudGlassPanel(highlighted = true, accentColor = activeAccent) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "HUD SIGNAL ALERT",
+                            text = aiState.statusLabel,
                             style = MaterialTheme.typography.labelLarge,
-                            color = HudNeonBright
+                            color = activeAccent,
+                            modifier = Modifier.weight(1f)
+                        )
+                        HudActionChip(
+                            label = "STOP",
+                            icon = Icons.Filled.Stop,
+                            accentColor = HudStateError,
+                            onClick = onStopAiAndVoice,
+                            testTagName = "stop_ai_voice_button"
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = activeAccent,
+                        trackColor = activeAccent.copy(alpha = 0.25f)
+                    )
+                }
+            }
+
+            is AiCallState.Error -> {
+                HudGlassPanel(highlighted = true, accentColor = HudStateError) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (aiState.isOffline) "HUD OFFLINE" else "HUD SIGNAL ALERT",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = HudStateError
                         )
                         IconButton(
                             onClick = onDismissError,
@@ -591,7 +752,7 @@ fun EvaAiProjectionCard(
                             Icon(
                                 imageVector = Icons.Filled.Close,
                                 contentDescription = stringResource(R.string.cd_close_panel),
-                                tint = HudNeonGreen,
+                                tint = HudStateError,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -599,20 +760,31 @@ fun EvaAiProjectionCard(
                     Text(
                         text = aiState.message,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = HudNeonGreen
+                        color = HudNeonBright
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    HudActionChip(
-                        label = "RETRY GEMINI",
-                        onClick = onRetry,
-                        testTagName = "retry_ai_button"
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HudActionChip(
+                            label = "RETRY GEMINI",
+                            onClick = onRetry,
+                            testTagName = "retry_ai_button"
+                        )
+                        if (onOpenSettings != null) {
+                            HudActionChip(
+                                label = "SETTINGS",
+                                icon = Icons.Filled.Settings,
+                                accentColor = HudStateThinking,
+                                onClick = onOpenSettings,
+                                testTagName = "error_open_settings_button"
+                            )
+                        }
+                    }
                 }
             }
 
             is AiCallState.Success, AiCallState.Idle -> {
                 if (lastResponse != null) {
-                    HudGlassPanel(highlighted = false) {
+                    HudGlassPanel(highlighted = isTtsSpeaking) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -640,28 +812,43 @@ fun EvaAiProjectionCard(
                                     )
                                 }
                             }
-                            IconButton(
-                                onClick = onClear,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("clear_hud_card_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = stringResource(R.string.action_clear_hud),
-                                    tint = HudNeonDim,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (isTtsSpeaking) {
+                                    HudActionChip(
+                                        label = "STOP VOICE",
+                                        icon = Icons.Filled.Stop,
+                                        accentColor = HudStateError,
+                                        onClick = onStopAiAndVoice,
+                                        testTagName = "stop_ai_voice_button"
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onClear,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("clear_hud_card_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = stringResource(R.string.action_clear_hud),
+                                        tint = HudNeonDim,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
 
-                        lastResponse.hudLines.forEach { line ->
-                            Text(
-                                text = "▸ $line",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = HudNeonBright,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
+                        if (lastResponse.visionDetails != null && lastResponse.visionDetails.hasAnyContent()) {
+                            StructuredVisionBlock(lastResponse.visionDetails)
+                        } else {
+                            lastResponse.hudLines.forEach { line ->
+                                Text(
+                                    text = "▸ $line",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = HudNeonBright,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
                         }
 
                         if (lastResponse.spokenReply.isNotBlank()) {
@@ -679,8 +866,106 @@ fun EvaAiProjectionCard(
     }
 }
 
+@Composable
+private fun StructuredVisionBlock(details: VisionStructuredInfo) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp)
+            .testTag("structured_vision_details"),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        details.mainObject?.let { VisionFieldRow("MAIN OBJECT", it) }
+        if (details.otherObjects.isNotEmpty()) {
+            VisionFieldRow("OTHER OBJECTS", details.otherObjects.joinToString(", "))
+        }
+        details.description?.let { VisionFieldRow("DESCRIPTION", it) }
+        details.position?.let { VisionFieldRow("POSITION", it) }
+        details.visibleText?.let { VisionFieldRow("VISIBLE TEXT", it) }
+        details.scene?.let { VisionFieldRow("SCENE", it) }
+        details.safety?.let { VisionFieldRow("SAFETY", it, isWarning = true) }
+    }
+}
+
+@Composable
+private fun VisionFieldRow(label: String, value: String, isWarning: Boolean = false) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = "$label:",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isWarning) HudStateThinking else HudNeonDim
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isWarning) HudStateThinking else HudNeonBright,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun AskEvaHistoryPanel(
+    history: List<AskEvaMessage>,
+    onClear: () -> Unit,
+    onClose: () -> Unit
+) {
+    HudGlassPanel(highlighted = true, modifier = Modifier.testTag("ask_eva_history_panel")) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "ASK EVA CONVERSATION (${history.size / 2})",
+                style = MaterialTheme.typography.labelLarge,
+                color = HudNeonGreen
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                HudActionChip(label = "CLR", onClick = onClear)
+                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.cd_close_panel),
+                        tint = HudNeonGreen
+                    )
+                }
+            }
+        }
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 175.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(history, key = { it.id }) { msg ->
+                val prefix = if (msg.isUser) {
+                    if (msg.attachedCamera) "YOU [CAM]" else "YOU"
+                } else {
+                    "EVA"
+                }
+                val color = when {
+                    msg.isError -> HudStateError
+                    msg.isUser -> HudNeonGreen
+                    else -> HudNeonBright
+                }
+                Text(
+                    text = "$prefix: ${msg.text}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = color
+                )
+            }
+        }
+    }
+}
+
 /**
- * Voice + Text command bar allowing hands-free "Hey Eva", one-tap mic capture, or direct EN/Hinglish commands.
+ * Voice + Text command bar allowing hands-free "Hey Eva", one-tap mic capture,
+ * Ask EVA chat history toggle, Stop Response button, and EN/Hinglish/Hindi commands.
  */
 @Composable
 fun EvaCommandBar(
@@ -688,7 +973,12 @@ fun EvaCommandBar(
     isListeningDirect: Boolean,
     onTapVoiceOrb: () -> Unit,
     onSubmitTextCommand: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isBusyOrSpeaking: Boolean = false,
+    hasChatHistory: Boolean = false,
+    showChatHistory: Boolean = false,
+    onStopResponse: () -> Unit = {},
+    onToggleChatHistory: () -> Unit = {}
 ) {
     var inputText by remember { mutableStateOf("") }
 
@@ -725,7 +1015,7 @@ fun EvaCommandBar(
             }
         }
 
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(modifier = Modifier.width(8.dp))
 
         Box(
             modifier = Modifier
@@ -761,6 +1051,38 @@ fun EvaCommandBar(
                     .fillMaxWidth()
                     .testTag("eva_command_input")
             )
+        }
+
+        if (hasChatHistory) {
+            IconButton(
+                onClick = onToggleChatHistory,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("ask_eva_history_toggle")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.History,
+                    contentDescription = "Toggle Ask EVA history",
+                    tint = if (showChatHistory) HudNeonGreen else HudNeonDim,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        if (isBusyOrSpeaking) {
+            IconButton(
+                onClick = onStopResponse,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("command_bar_stop_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Stop,
+                    contentDescription = stringResource(R.string.cd_stop_response),
+                    tint = HudStateError,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
         }
 
         IconButton(
