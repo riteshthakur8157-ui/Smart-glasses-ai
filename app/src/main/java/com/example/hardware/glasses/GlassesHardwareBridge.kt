@@ -37,9 +37,12 @@ interface GlassesAudioInputBridge {
     val sourceName: String
     val isListening: StateFlow<Boolean>
     val partialTranscript: StateFlow<String>
+    val wakeWordState: StateFlow<String>
     fun startPushToTalk(language: EvaLanguage)
     fun cancelListening()
     fun setWakeWordEnabled(enabled: Boolean, language: EvaLanguage)
+    fun setContinuousCaptureMode(enabled: Boolean, localeTag: String? = null)
+    fun setExternalAudioCaptureActive(active: Boolean)
     fun setLanguage(language: EvaLanguage)
     fun setEvaSpeaking(speaking: Boolean)
     fun setForeground(foreground: Boolean)
@@ -52,9 +55,13 @@ class PhoneAudioInputBridge(
     override val sourceName: String = "Phone Microphone"
     override val isListening: StateFlow<Boolean> get() = manager.isListening
     override val partialTranscript: StateFlow<String> get() = manager.partialTranscript
+    override val wakeWordState: StateFlow<String> get() = manager.wakeWordState
     override fun startPushToTalk(language: EvaLanguage) = manager.startPushToTalk(language)
     override fun cancelListening() = manager.cancelListening()
     override fun setWakeWordEnabled(enabled: Boolean, language: EvaLanguage) = manager.setWakeWordEnabled(enabled, language)
+    override fun setContinuousCaptureMode(enabled: Boolean, localeTag: String?) =
+        manager.setContinuousCaptureMode(enabled, localeTag)
+    override fun setExternalAudioCaptureActive(active: Boolean) = manager.setExternalAudioCaptureActive(active)
     override fun setLanguage(language: EvaLanguage) = manager.setLanguage(language)
     override fun setEvaSpeaking(speaking: Boolean) = manager.setEvaSpeaking(speaking)
     override fun setForeground(foreground: Boolean) = manager.setForeground(foreground)
@@ -65,7 +72,12 @@ interface GlassesAudioOutputBridge {
     val sourceName: String
     val isSpeaking: StateFlow<Boolean>
     fun speak(text: String, language: EvaLanguage, playAlertToneFirst: Boolean = false, onComplete: (() -> Unit)? = null)
+    fun playWakeChime()
+    fun playCommandAckChime()
     fun playSafetyAlertTone()
+    fun enqueueLivePcmChunk(pcm24kMono: ByteArray)
+    fun flushLiveAudioStream()
+    fun stopLiveAudioStream()
     fun stop()
     fun shutdown()
 }
@@ -77,7 +89,12 @@ class PhoneAudioOutputBridge(
     override val isSpeaking: StateFlow<Boolean> get() = ttsManager.isSpeaking
     override fun speak(text: String, language: EvaLanguage, playAlertToneFirst: Boolean, onComplete: (() -> Unit)?) =
         ttsManager.speak(text, language, playAlertToneFirst, onComplete)
+    override fun playWakeChime() = ttsManager.playWakeChime()
+    override fun playCommandAckChime() = ttsManager.playCommandAckChime()
     override fun playSafetyAlertTone() = ttsManager.playSafetyAlertTone()
+    override fun enqueueLivePcmChunk(pcm24kMono: ByteArray) = ttsManager.enqueueLivePcmChunk(pcm24kMono)
+    override fun flushLiveAudioStream() = ttsManager.flushLiveAudioStream()
+    override fun stopLiveAudioStream() = ttsManager.stopLiveAudioStream()
     override fun stop() = ttsManager.stop()
     override fun shutdown() = ttsManager.shutdown()
 }

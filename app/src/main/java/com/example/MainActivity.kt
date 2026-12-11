@@ -33,7 +33,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Keep smart-glasses display awake continuously while Eva is active
+        // Keep AR smart-glasses display awake continuously while Eva is active
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         enableEdgeToEdge(
@@ -55,11 +55,19 @@ class MainActivity : ComponentActivity() {
                     viewModel.refreshPermissions()
                 }
 
-                // Automatically request CAMERA + RECORD_AUDIO once API key is configured
-                LaunchedEffect(uiState.hasApiKey, uiState.permissions.allGranted) {
-                    if (uiState.hasApiKey && !uiState.permissions.allGranted && !hasPromptedInitialPermissions) {
+                // One-time permission prompt after API key is configured (Camera + Mic + optional Location)
+                LaunchedEffect(
+                    uiState.hasApiKey,
+                    uiState.permissions.requiredGranted,
+                    uiState.settings.permissionRationaleShown
+                ) {
+                    if (uiState.hasApiKey &&
+                        !uiState.permissions.requiredGranted &&
+                        !hasPromptedInitialPermissions &&
+                        uiState.settings.permissionRationaleShown
+                    ) {
                         hasPromptedInitialPermissions = true
-                        permissionLauncher.launch(PermissionHelper.REQUIRED_PERMISSIONS)
+                        permissionLauncher.launch(PermissionHelper.INITIAL_REQUEST_PERMISSIONS)
                     }
                 }
 
@@ -83,20 +91,23 @@ class MainActivity : ComponentActivity() {
                     frameHolder = viewModel.frameHolder,
                     onTap = viewModel::onScreenTap,
                     onLongPress = viewModel::onScreenLongPress,
-                    onTestAiLongPress = viewModel::runTestAiOnce,
-                    onDismissTestAiReport = viewModel::dismissTestAiReport,
+                    onToggleDebugLine = viewModel::toggleHiddenDebugLine,
                     onSwipeUpSettings = viewModel::openSettingsSheet,
                     onDismissSettings = viewModel::closeSettingsSheet,
                     onSaveApiKey = viewModel::saveApiKey,
                     onClearApiKey = viewModel::clearApiKey,
                     onRequestPermissions = {
-                        permissionLauncher.launch(PermissionHelper.REQUIRED_PERMISSIONS)
+                        viewModel.markPermissionRationaleShown()
+                        permissionLauncher.launch(PermissionHelper.INITIAL_REQUEST_PERMISSIONS)
                     },
                     onOpenAppSettings = { PermissionHelper.openAppSettings(context) },
+                    onOpenNotificationAccess = { PermissionHelper.openNotificationListenerSettings(context) },
                     onLanguageSelected = viewModel::updateLanguage,
                     onScanSpeedSelected = viewModel::updateScanSpeed,
                     onVoiceToggle = viewModel::updateVoiceEnabled,
-                    onWakeWordToggle = viewModel::updateWakeWordEnabled
+                    onWakeWordToggle = viewModel::updateWakeWordEnabled,
+                    onBoxesToggle = viewModel::updateShowBoxes,
+                    onLiveAudioToggle = viewModel::updateLiveAudioEnabled
                 )
             }
         }

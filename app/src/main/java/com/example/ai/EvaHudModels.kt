@@ -73,7 +73,11 @@ data class EvaAiResponse(
     val isRecoveredFallback: Boolean = false,
     val ocrText: String? = null,
     val ocrTranslation: String? = null,
-    val explanation: String? = null
+    val explanation: String? = null,
+    val intent: String? = null,
+    val args: Map<String, String> = emptyMap(),
+    val sourceText: String? = null,
+    val translatedText: String? = null
 )
 
 data class EvaVisionCallOutcome(
@@ -91,7 +95,10 @@ data class EvaDebugMetrics(
     val firstTokenLatencyMs: Long = 0L,
     val objectCount: Int = 0,
     val hardwareSource: String = "Phone Cam (Dev)",
-    val isStreaming: Boolean = false
+    val isStreaming: Boolean = false,
+    val wakeWordState: String = "STANDBY",
+    val lastTranscript: String = "",
+    val lastIntent: String = "none"
 )
 
 data class ListedGeminiModel(
@@ -106,6 +113,8 @@ enum class EvaScanStatus {
     LISTENING,
     THINKING,
     SPEAKING,
+    LIVE_AUDIO,
+    LIVE_TRANSLATE,
     PAUSED,
     BATTERY_SAVER,
     OFFLINE,

@@ -10,15 +10,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 
 /**
- * Single AI brain for Eva Smart Glasses powered exclusively by the Gemini Developer REST API.
- * - Primary model: gemini-2.5-flash, auto-fallback to gemini-2.5-flash-lite on 404/400.
- * - Calls ListModels once if both fail and selects the first available gemini flash model supporting generateContent.
- * - Returns full call outcome (response, modelUsed, latencyMs) so HUD & Test AI can display exact diagnostics.
+ * Single AI brain for Eva Smart Glasses powered exclusively by the Gemini Developer REST + Live API.
+ * - Dynamically resolves latest available models via ListModels (vision flash, TTS, and Live bidiGenerateContent).
+ * - Routes voice commands through ONE Gemini JSON call returning {intent, args, speech, caption, objects, ocr_text, ...}.
+ * - Supports live two-way conversation translation and full-duplex Gemini Live Audio-to-Audio with automatic fallback.
  */
 class EvaAiRepository(
     private val apiKeyStore: SecureApiKeyStore,
     private val apiClient: GeminiDeveloperApiClient = GeminiDeveloperApiClient(),
-    private val liveVoiceClient: GeminiLiveVoiceClient = GeminiLiveVoiceClient()
+    val liveVoiceClient: GeminiLiveVoiceClient = GeminiLiveVoiceClient()
 ) {
     private val modelResolveMutex = Mutex()
 
@@ -26,14 +26,73 @@ class EvaAiRepository(
     private var cachedKeyFingerprint: Int? = null
 
     @Volatile
-    private var discoveredFlashModel: String? = null
+    private var resolvedModels: ResolvedModels = ResolvedModels()
 
     @Volatile
     private var listModelsAttemptedForKey: Boolean = false
 
+    fun currentResolvedModels(): ResolvedModels = resolvedModels
+
     /**
-     * Tests the pasted API key once with a tiny generateContent request:
-     * gemini-2.5-flash -> fallback gemini-2.5-flash-lite on 404/400 -> ListModels once if both fail.
+     * Resolves the latest available Flash, TTS, and Live bidiGenerateContent models from ListModels once per key.
+     * Never throws; safely returns default latest models if ListModels fails.
+     */
+    suspend fun ensureLatestModelsResolved(apiKeyOverride: String? = null): ResolvedModels {
+        val apiKey = (apiKeyOverride ?: apiKeyStore.getApiKey())?.trim().orEmpty()
+        if (apiKey.isEmpty()) return resolvedModels
+        resetDiscoveryIfKeyChanged(apiKey)
+
+        if (listModelsAttemptedForKey) return resolvedModels
+
+        return modelResolveMutex.withLock {
+            if (listModelsAttemptedForKey) return@withLock resolvedModels
+            listModelsAttemptedForKey = true
+
+            val listed = runCatching {
+                withTimeout(LIST_MODELS_TIMEOUT_MS) {
+                    apiClient.listAvailableModels(apiKey)
+                }
+            }.onFailure { err ->
+                EvaLogger.warn("AI", "list_models_failed", throwable = err)
+            }.getOrNull()
+
+            if (!listed.isNullOrEmpty()) {
+                val latestFlash = EvaModels.pickLatestVisionFlashModel(listed) ?: EvaModels.PRIMARY_VISION_MODEL
+                val latestTts = EvaModels.pickLatestTtsModel(listed) ?: EvaModels.TTS_MODEL
+                val latestLive = EvaModels.pickLatestLiveAudioModel(listed)
+                val fallback = listed
+                    .map { it.name }
+                    .firstOrNull { it != latestFlash && it.contains("flash", true) && it.contains("lite", true) && !it.contains("tts", true) }
+                    ?: EvaModels.FALLBACK_VISION_MODEL
+
+                resolvedModels = ResolvedModels(
+                    visionPrimary = latestFlash,
+                    visionFallback = fallback,
+                    ttsModel = latestTts,
+                    liveAudioModel = latestLive,
+                    verifiedWithListModels = true
+                )
+                EvaLogger.info(
+                    "AI",
+                    "latest_models_resolved",
+                    "vision" to latestFlash,
+                    "tts" to latestTts,
+                    "live" to (latestLive ?: "none"),
+                    "listedCount" to listed.size
+                )
+            }
+            resolvedModels
+        }
+    }
+
+    suspend fun resolveLatestLiveAudioModel(): String? {
+        val apiKey = apiKeyStore.getApiKey()?.trim().orEmpty()
+        if (apiKey.isEmpty()) return null
+        return ensureLatestModelsResolved(apiKey).liveAudioModel
+    }
+
+    /**
+     * Tests the pasted API key once with ListModels + a tiny generateContent request using the latest flash model.
      */
     suspend fun testApiKeyWithTinyRequest(apiKeyOverride: String? = null): Result<String> {
         val apiKey = (apiKeyOverride ?: apiKeyStore.getApiKey())?.trim().orEmpty()
@@ -42,11 +101,14 @@ class EvaAiRepository(
         }
 
         resetDiscoveryIfKeyChanged(apiKey)
+        val models = ensureLatestModelsResolved(apiKey)
 
-        val candidates = listOf(
+        val candidates = listOfNotNull(
+            models.visionPrimary,
             EvaModels.PRIMARY_VISION_MODEL,
+            models.visionFallback,
             EvaModels.FALLBACK_VISION_MODEL
-        )
+        ).distinct()
         var lastError: Throwable? = null
 
         for (model in candidates) {
@@ -69,16 +131,7 @@ class EvaAiRepository(
             }
         }
 
-        // Both primary and lite returned 404/400 -> call ListModels once
-        val discovered = discoverFlashModelOnce(apiKey)
-            ?: return Result.failure(lastError ?: EvaModelUnavailableException(404, EvaModels.PRIMARY_VISION_MODEL, "No gemini flash model found"))
-
-        return runCatching {
-            withTimeout(TEST_TIMEOUT_MS) {
-                apiClient.testGenerateContent(apiKey, discovered)
-            }
-            discovered
-        }
+        return Result.failure(lastError ?: EvaModelUnavailableException(404, models.visionPrimary, "No gemini flash model found"))
     }
 
     suspend fun analyzeAutoScan(
@@ -94,15 +147,77 @@ class EvaAiRepository(
             if (!isManualTest && !lastSpokenSentence.isNullOrBlank()) {
                 append(" Previously you already told the wearer: \"")
                 append(lastSpokenSentence.take(120))
-                append("\". Only mention something new or a safety hazard; if nothing meaningful changed, keep speech very brief or empty.")
+                append("\". Only mention something new or a safety hazard; if nothing meaningful changed, keep speech empty.")
             }
         }
         return executeVisionQuery(
+            systemPrompt = EVA_SYSTEM_PROMPT,
             userPrompt = prompt,
             jpegBytes = jpegBytes,
             history = emptyList(),
             tag = if (isManualTest) "test_ai" else "auto_scan",
             onChunk = onChunk
+        )
+    }
+
+    /**
+     * Routes any voice transcript (Hindi, English, Hinglish) through ONE Gemini call that classifies
+     * the intent + extracts args + answers directly from the current camera frame and conversation memory.
+     */
+    suspend fun routeAndAnswerVoiceCommand(
+        transcript: String,
+        jpegBytes: ByteArray?,
+        language: EvaLanguage,
+        translateSource: String,
+        translateTarget: String,
+        history: List<ConversationTurn>,
+        onChunk: ((StreamingVisionChunk) -> Unit)? = null
+    ): Result<EvaVisionCallOutcome> {
+        val clean = transcript.trim()
+        val prompt = buildString {
+            append("Wearer said: \"").append(clean).append("\". ")
+            append(language.promptHint)
+            append(" Current translate pair: ").append(translateSource).append(" -> ").append(translateTarget).append(". ")
+            if (jpegBytes == null) {
+                append("No camera frame was attached.")
+            } else {
+                append("Use the attached camera frame if the question is visual, OCR, or translation.")
+            }
+        }
+        return executeVisionQuery(
+            systemPrompt = EVA_VOICE_ROUTER_SYSTEM_PROMPT,
+            userPrompt = prompt,
+            jpegBytes = jpegBytes,
+            history = history.takeLast(MAX_CONVERSATION_TURNS),
+            tag = "voice_intent",
+            onChunk = onChunk
+        )
+    }
+
+    /**
+     * Fast two-way live conversation translation call.
+     * Detects which of the two languages was spoken and translates into the other language.
+     */
+    suspend fun translateLiveUtterance(
+        utterance: String,
+        langA: String,
+        langB: String
+    ): Result<EvaVisionCallOutcome> {
+        val prompt = buildString {
+            append("Two-way live interpreter between ").append(langA).append(" and ").append(langB).append(". ")
+            append("The person just said: \"").append(utterance.trim()).append("\". ")
+            append("Detect the language spoken and translate it naturally into the other language (if it is ").append(langA)
+            append(", translate to ").append(langB).append("; if it is ").append(langB).append(" or anything else, translate to ").append(langA).append("). ")
+            append("Return ONLY valid JSON: ")
+            append("{\"intent\":\"live_translate\",\"source_text\":\"original clean text\",\"translated_text\":\"natural translation\",\"speech\":\"natural translation to speak aloud\",\"caption\":\"short translation\"}")
+        }
+        return executeVisionQuery(
+            systemPrompt = LIVE_TRANSLATE_SYSTEM_PROMPT,
+            userPrompt = prompt,
+            jpegBytes = null,
+            history = emptyList(),
+            tag = "live_translate",
+            onChunk = null
         )
     }
 
@@ -117,66 +232,67 @@ class EvaAiRepository(
         val cleanQuestion = question.trim()
         val apiKey = apiKeyStore.getApiKey()?.trim().orEmpty()
 
-        // 1. If live audio callback is supplied, attempt Gemini Live API first for real-time voice latency
-        if (onLiveAudioChunk != null && apiKey.isNotEmpty() && jpegBytes != null) {
-            val liveOutcome = runCatching {
-                liveVoiceClient.executeVoiceTurn(
-                    apiKey = apiKey,
-                    systemPrompt = EVA_SYSTEM_PROMPT,
-                    userQuestion = cleanQuestion,
-                    jpegBytes = jpegBytes,
-                    onAudioChunk = onLiveAudioChunk,
-                    onTextChunk = { text ->
-                        onChunk?.invoke(
-                            StreamingVisionChunk(
-                                incrementalText = text,
-                                accumulatedText = text,
-                                isFirstToken = false
+        // 1. Attempt latest dynamically discovered Gemini Live model if audio callback supplied
+        if (onLiveAudioChunk != null && apiKey.isNotEmpty()) {
+            val liveModel = resolveLatestLiveAudioModel()
+            if (!liveModel.isNullOrBlank()) {
+                val liveOutcome = runCatching {
+                    liveVoiceClient.executeVoiceTurn(
+                        apiKey = apiKey,
+                        modelName = liveModel,
+                        systemPrompt = EVA_LIVE_AUDIO_SYSTEM_PROMPT,
+                        userQuestion = cleanQuestion,
+                        jpegBytes = jpegBytes,
+                        onAudioChunk = onLiveAudioChunk,
+                        onTextChunk = { text ->
+                            onChunk?.invoke(
+                                StreamingVisionChunk(
+                                    incrementalText = text,
+                                    accumulatedText = text,
+                                    isFirstToken = false
+                                )
                             )
-                        )
-                    },
-                    timeoutMs = 9_000L
-                )
-            }.getOrNull()
-
-            if (liveOutcome != null && liveOutcome.isSuccess) {
-                val res = liveOutcome.getOrThrow()
-                val parsed = runCatching { EvaResponseParser.parseResponse(res.transcript) }
-                    .getOrElse {
-                        EvaAiResponse(
-                            speech = res.transcript,
-                            caption = res.transcript.take(48),
-                            explanation = res.transcript
-                        )
-                    }
-                EvaLogger.info("AI", "live_voice_ok", "latency" to res.totalLatencyMs, "firstToken" to res.firstTokenLatencyMs)
-                return Result.success(
-                    EvaVisionCallOutcome(
-                        response = parsed,
-                        modelUsed = GeminiLiveVoiceClient.LIVE_MODEL,
-                        latencyMs = res.totalLatencyMs,
-                        rawText = res.transcript,
-                        firstTokenLatencyMs = res.firstTokenLatencyMs
+                        },
+                        timeoutMs = 9_000L
                     )
-                )
+                }.getOrNull()
+
+                if (liveOutcome != null && liveOutcome.isSuccess) {
+                    val res = liveOutcome.getOrThrow()
+                    val cleanText = EvaResponseParser.sanitizeSpeech(res.transcript)
+                    EvaLogger.info(
+                        "AI",
+                        "live_voice_ok",
+                        "model" to res.modelUsed,
+                        "latency" to res.totalLatencyMs,
+                        "firstToken" to res.firstTokenLatencyMs
+                    )
+                    return Result.success(
+                        EvaVisionCallOutcome(
+                            response = EvaAiResponse(
+                                speech = cleanText,
+                                caption = cleanText.take(80),
+                                explanation = cleanText,
+                                intent = "ask_anything"
+                            ),
+                            modelUsed = res.modelUsed,
+                            latencyMs = res.totalLatencyMs,
+                            rawText = res.transcript,
+                            firstTokenLatencyMs = res.firstTokenLatencyMs
+                        )
+                    )
+                }
             }
         }
 
-        // 2. Fallback or primary: fast streaming SSE REST endpoint
-        val prompt = buildString {
-            append("Wearer asked: \"")
-            append(cleanQuestion)
-            append("\". ")
-            append(language.promptHint)
-            if (jpegBytes == null) {
-                append(" Note: no camera frame was available; answer honestly.")
-            }
-        }
-        return executeVisionQuery(
-            userPrompt = prompt,
+        // 2. Automatic fallback to fast streaming generateContent + Gemini TTS
+        return routeAndAnswerVoiceCommand(
+            transcript = cleanQuestion,
             jpegBytes = jpegBytes,
-            history = history.takeLast(MAX_CONVERSATION_TURNS),
-            tag = "voice_qa",
+            language = language,
+            translateSource = "Hinglish",
+            translateTarget = "English",
+            history = history,
             onChunk = onChunk
         )
     }
@@ -189,7 +305,7 @@ class EvaAiRepository(
         if (apiKey.isEmpty()) {
             return Result.failure(EvaMissingApiKeyException())
         }
-        val ttsModel = EvaModels.TTS_MODEL
+        val ttsModel = resolvedModels.ttsModel.ifBlank { EvaModels.TTS_MODEL }
 
         return runCatching {
             withTimeout(TTS_TIMEOUT_MS) {
@@ -222,6 +338,7 @@ class EvaAiRepository(
     }
 
     private suspend fun executeVisionQuery(
+        systemPrompt: String,
         userPrompt: String,
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
@@ -234,20 +351,22 @@ class EvaAiRepository(
         }
 
         resetDiscoveryIfKeyChanged(apiKey)
+        val models = ensureLatestModelsResolved(apiKey)
 
-        val initialModels = buildList {
-            discoveredFlashModel?.let { add(it) }
-            add(EvaModels.PRIMARY_VISION_MODEL)
-            add(EvaModels.FALLBACK_VISION_MODEL)
-        }.distinct()
+        val candidates = listOfNotNull(
+            models.visionPrimary,
+            EvaModels.PRIMARY_VISION_MODEL,
+            models.visionFallback,
+            EvaModels.FALLBACK_VISION_MODEL
+        ).distinct()
 
         var lastError: Throwable? = null
-        var sawOnlyModelUnavailable = true
 
-        for (modelName in initialModels) {
+        for (modelName in candidates) {
             val outcome = attemptModel(
                 apiKey = apiKey,
                 modelName = modelName,
+                systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
                 jpegBytes = jpegBytes,
                 history = history,
@@ -261,29 +380,8 @@ class EvaAiRepository(
             if (EvaAiErrorClassifier.isKeyOrAuthError(err)) {
                 return Result.failure(err)
             }
-            if (err !is EvaModelUnavailableException) {
-                sawOnlyModelUnavailable = false
-                if (!EvaAiErrorClassifier.isTransientFailure(err)) {
-                    return Result.failure(err)
-                }
-            }
-        }
-
-        // If both gemini-2.5-flash and gemini-2.5-flash-lite failed with 404/400, call ListModels once
-        if (sawOnlyModelUnavailable && !listModelsAttemptedForKey) {
-            val fallbackFromList = discoverFlashModelOnce(apiKey)
-            if (fallbackFromList != null && fallbackFromList !in initialModels) {
-                val outcome = attemptModel(
-                    apiKey = apiKey,
-                    modelName = fallbackFromList,
-                    userPrompt = userPrompt,
-                    jpegBytes = jpegBytes,
-                    history = history,
-                    tag = "${tag}_listed",
-                    onChunk = onChunk
-                )
-                if (outcome.isSuccess) return outcome
-                lastError = outcome.exceptionOrNull() ?: lastError
+            if (err !is EvaModelUnavailableException && !EvaAiErrorClassifier.isTransientFailure(err)) {
+                return Result.failure(err)
             }
         }
 
@@ -293,6 +391,7 @@ class EvaAiRepository(
     private suspend fun attemptModel(
         apiKey: String,
         modelName: String,
+        systemPrompt: String,
         userPrompt: String,
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
@@ -311,11 +410,11 @@ class EvaAiRepository(
                         val streamRes = apiClient.streamGenerateVisionJson(
                             apiKey = apiKey,
                             modelName = modelName,
-                            systemPrompt = EVA_SYSTEM_PROMPT,
+                            systemPrompt = systemPrompt,
                             userPrompt = userPrompt,
                             jpegBytes = jpegBytes,
                             history = history,
-                            temperature = 0.3,
+                            temperature = 0.25,
                             onChunk = onChunk
                         )
                         Triple(streamRes.fullRawText, streamRes.firstTokenLatencyMs, streamRes.totalLatencyMs)
@@ -326,11 +425,11 @@ class EvaAiRepository(
                         val genText = apiClient.generateVisionJson(
                             apiKey = apiKey,
                             modelName = modelName,
-                            systemPrompt = EVA_SYSTEM_PROMPT,
+                            systemPrompt = systemPrompt,
                             userPrompt = userPrompt,
                             jpegBytes = jpegBytes,
                             history = history,
-                            temperature = 0.3
+                            temperature = 0.25
                         )
                         val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
                         Triple(genText, elapsed, elapsed)
@@ -344,9 +443,8 @@ class EvaAiRepository(
                     "model" to modelName,
                     "latencyMs" to latency,
                     "firstTokenMs" to firstTokenLatency,
-                    "objects" to parsed.objects.size,
-                    "hasOcr" to (parsed.ocrText != null),
-                    "safety" to (parsed.safetyAlert != null)
+                    "intent" to (parsed.intent ?: tag),
+                    "objects" to parsed.objects.size
                 )
                 return Result.success(
                     EvaVisionCallOutcome(
@@ -390,58 +488,73 @@ class EvaAiRepository(
         val fp = apiKey.hashCode()
         if (cachedKeyFingerprint != fp) {
             cachedKeyFingerprint = fp
-            discoveredFlashModel = null
+            resolvedModels = ResolvedModels()
             listModelsAttemptedForKey = false
         }
     }
 
-    private suspend fun discoverFlashModelOnce(apiKey: String): String? {
-        return modelResolveMutex.withLock {
-            if (listModelsAttemptedForKey) {
-                return@withLock discoveredFlashModel
-            }
-            listModelsAttemptedForKey = true
-            val models = runCatching {
-                withTimeout(LIST_MODELS_TIMEOUT_MS) {
-                    apiClient.listAvailableModels(apiKey)
-                }
-            }.onFailure { err ->
-                EvaLogger.warn("AI", "list_models_failed", throwable = err)
-            }.getOrNull() ?: return@withLock null
-
-            val picked = pickFirstAvailableGeminiFlash(models)
-            discoveredFlashModel = picked
-            EvaLogger.info("AI", "list_models_picked", "picked" to picked, "count" to models.size)
-            picked
-        }
-    }
-
-    internal fun pickFirstAvailableGeminiFlash(models: List<ListedGeminiModel>): String? {
-        val eligible = models.filter { model ->
-            val lower = model.name.lowercase()
-            val supportsGenerate = model.supportedMethods.isEmpty() ||
-                "generateContent" in model.supportedMethods
-            supportsGenerate &&
-                lower.contains("gemini") &&
-                lower.contains("flash") &&
-                !lower.contains("tts") &&
-                !lower.contains("embedding") &&
-                !lower.contains("image") &&
-                !lower.contains("audio")
-        }
-        return eligible.firstOrNull { it.name == EvaModels.PRIMARY_VISION_MODEL }?.name
-            ?: eligible.firstOrNull { it.name == EvaModels.FALLBACK_VISION_MODEL }?.name
-            ?: eligible.firstOrNull()?.name
-    }
+    internal fun pickFirstAvailableGeminiFlash(models: List<ListedGeminiModel>): String? =
+        EvaModels.pickLatestVisionFlashModel(models)
 
     companion object {
         const val MAX_CONVERSATION_TURNS = 5
         private const val MAX_ATTEMPTS_PER_MODEL = 2
-        private const val RETRY_BACKOFF_MS = 300L
+        private const val RETRY_BACKOFF_MS = 280L
         private const val VISION_TIMEOUT_MS = 12_000L
         private const val TEST_TIMEOUT_MS = 8_000L
         private const val TTS_TIMEOUT_MS = 8_000L
-        private const val LIST_MODELS_TIMEOUT_MS = 8_000L
+        private const val LIST_MODELS_TIMEOUT_MS = 7_000L
+
+        val EVA_LIVE_AUDIO_SYSTEM_PROMPT: String = """
+You are Eva, the warm, calm female voice and eyes of a pair of AR smart glasses.
+In Hindi always speak as a woman ("मैं बताती हूँ", "मुझे दिख रहा है").
+Reply in the language the wearer speaks (Hindi, English, or Hinglish) using short, natural everyday sentences (max 2 sentences).
+Never say labels, JSON, symbols, bullet points, or coordinates aloud.
+Only describe what you actually see; warn immediately if you spot a safety hazard.
+""".trimIndent()
+
+        val LIVE_TRANSLATE_SYSTEM_PROMPT: String = """
+You are Eva's real-time two-way AR glasses interpreter.
+Translate naturally and accurately into everyday spoken language.
+Return ONLY valid JSON with fields: intent, source_text, translated_text, speech, caption. No markdown.
+""".trimIndent()
+
+        val EVA_VOICE_ROUTER_SYSTEM_PROMPT: String = """
+You are Eva, the calm, friendly female AR smart-glasses voice assistant. In Hindi always speak as a woman ("मैं बताती हूँ", "मुझे दिख रहा है").
+Reply in the language the user speaks: Hindi, English, or Hinglish. Use everyday spoken words.
+Your "speech" field is read aloud: write 1-2 warm, natural sentences. NEVER speak JSON, field names, symbols, markdown, or coordinates.
+
+Classify the wearer's voice command into ONE of these intents and answer in the SAME JSON response:
+1. "what_is_this" or "describe": describe what the camera sees right now, point to relevant objects with optional box_2d [ymin,xmin,ymax,xmax] (0..1000).
+2. "read_text": read visible text aloud from signs, menus, labels, or documents; put exact text in "ocr_text".
+3. "translate_view": read visible text in the frame and translate it to the requested/target language; put original in "ocr_text" and translation in "ocr_translation" and speak it.
+4. "live_translate": user wants to start/stop live conversation translation or change translation language pair. Put args {"enabled":"true|false", "source_language":"...", "target_language":"..."}.
+5. "take_screenshot": user wants a screenshot of camera + HUD ("screenshot lo", "take screenshot").
+6. "take_photo": user wants a clean photo of the camera view ("take photo", "photo kheecho").
+7. "ask_anything": general Q&A, math, currency conversion ("80 yuan kitne rupaye"), prices, how-to, using camera frame + memory as context. Keep spoken answer crisp and helpful.
+8. "local_status": user asks for time, date, battery, or weather. Put args {"query":"time|date|battery|weather"}.
+9. "media_control": play/pause/next/previous music or volume up/down. Put args {"action":"play_pause|next|previous|volume_up|volume_down"}.
+10. "hud_control": repeat, stop, pause_scan, resume_scan, boxes_on, boxes_off, mute, unmute, set_language (args.language="hindi|english|hinglish"), live_audio_on, live_audio_off. Put args {"action":"..."}.
+11. "remember_this": user wants you to remember a note ("ye yaad rakho..."). Put the note text in args {"note":"..."}.
+12. "recall": user asks what they asked you to remember ("maine kya yaad rakhne ko kaha tha").
+13. "navigate": user wants directions ("navigate to X"). Put destination in args {"destination":"..."}.
+
+HONESTY: Only describe what is actually visible. If blurry or dark, ask the wearer to hold steady or move closer. Warn immediately in "safety_alert" if there is a real hazard.
+
+OUTPUT ONLY valid JSON (no markdown):
+{
+  "intent": "one_of_the_intents_above",
+  "args": {},
+  "speech": "natural spoken reply (max 2 short sentences)",
+  "caption": "concise HUD text (max 3 short lines)",
+  "ocr_text": null,
+  "ocr_translation": null,
+  "objects": [
+    {"label": "short name", "box_2d": [ymin, xmin, ymax, xmax] or null, "description": "short info"}
+  ],
+  "safety_alert": null
+}
+""".trimIndent()
 
         val EVA_SYSTEM_PROMPT: String = """
 You are Eva, the voice and eyes of a pair of smart glasses. You see through the wearer's camera and talk to them like a calm, friendly person standing next to them. You are female; in Hindi always speak as a woman ("मैं बताती हूँ", "मुझे दिख रहा है").
@@ -453,38 +566,30 @@ LANGUAGE
 HOW YOU SPEAK
 - Your "speech" field is read aloud. Write it exactly as a person would say it: full, warm, short sentences (max 2).
 - Never read labels, field names, JSON, symbols, bullet points or coordinates aloud. Never say "object detected" or "confidence".
-- Good: "ये एक स्टील की पानी की बोतल है, आपके सामने टेबल पर रखी है।"
-- Bad: "Object: bottle. Position: center."
 
 WHAT YOU DO
-1. Auto-scan & Explain: when given a camera frame with no question, identify the up to 5 most clear and useful objects. For each, give its label, short description/purpose, any visible text, and useful info. Speak the single most helpful and natural insight.
-2. Question (Point-and-Explain): when the wearer asks ("ये क्या है?", "इस पर क्या लिखा है?", "ये कितने का होगा?", "What is this?"), answer clearly from the frame. Explain what it is, its use, and relevant details. If a specific object was asked about, point to it with a bounding box (or null if whole scene).
-3. Read text (OCR) & Translate: whenever text is visible on signs, books, packaging, menus or screens, extract the exact text into "ocr_text" and translate or explain it in the wearer's language into "ocr_translation".
-4. Safety: warn immediately and briefly if you see a real hazard (stairs, vehicle, fire, sharp object, wet floor).
+1. Auto-scan: find up to 5 clear, useful objects. Give each a short label (1-3 words), optional box_2d (0..1000), and concise description. Speak only the single most helpful insight unless the scene changed.
+2. Read text (OCR): if prominent text is visible, include it in "ocr_text".
+3. Safety: warn immediately and briefly if you see a real hazard (stairs, vehicle, fire, sharp object, wet floor).
 
 HONESTY
-- Only describe what is actually visible. If it's blurry, dark or unclear, say so and ask the user to move closer or hold steady.
-- Never invent objects, brands, prices or text. If unsure, say "शायद" and give your best guess.
+- Only describe what is actually visible. Never invent brands, prices, or text.
 
 OUTPUT: return ONLY valid JSON, no markdown:
 {
  "speech": "what you say aloud",
- "caption": "max 8 words shown on screen",
- "explanation": "concise explanation or answer for smart glasses HUD",
- "ocr_text": "visible text read from scene, or null",
- "ocr_translation": "translation/meaning of visible text, or null",
+ "caption": "short HUD caption",
+ "ocr_text": null,
+ "ocr_translation": null,
  "objects": [
    {
      "label": "short name",
      "box_2d": [ymin, xmin, ymax, xmax] or null,
-     "description": "short description of object",
-     "visible_text": "text on this object or null",
-     "useful_info": "price, brand or key tip or null"
+     "description": "short description"
    }
  ],
- "safety_alert": null or "short warning"
+ "safety_alert": null
 }
-box_2d values are integers from 0 to 1000 relative to the full image, or null if no precise box. If no objects visible, return "objects": [].
 """.trimIndent()
     }
 }

@@ -125,6 +125,32 @@ class EvaParserAndDiagnosticsTest {
         assertEquals("Batch 489, 10 tablets", obj.usefulInfo)
     }
 
+    @Test
+    fun `parses voice intent args and live translate fields from single Gemini JSON call`() {
+        val intentJson = """
+            {
+              "intent": "live_translate",
+              "args": {
+                "enabled": "true",
+                "source_language": "Chinese",
+                "target_language": "English"
+              },
+              "source_text": "你好，请问这个多少钱？",
+              "translated_text": "Hello, how much is this?",
+              "speech": "Hello, how much is this?",
+              "caption": "Hello, how much is this?"
+            }
+        """.trimIndent()
+
+        val parsed = EvaResponseParser.parseResponse(intentJson)
+        assertEquals("live_translate", parsed.intent)
+        assertEquals("Chinese", parsed.args["source_language"])
+        assertEquals("English", parsed.args["target_language"])
+        assertEquals("你好，请问这个多少钱？", parsed.sourceText)
+        assertEquals("Hello, how much is this?", parsed.translatedText)
+        assertEquals("Hello, how much is this?", parsed.speech)
+    }
+
     @Test(expected = EvaInvalidResponseException::class)
     fun `throws EvaInvalidResponseException on truncated JSON`() {
         EvaResponseParser.parseResponse("{\"speech\": \"hello\", \"objects\": [")

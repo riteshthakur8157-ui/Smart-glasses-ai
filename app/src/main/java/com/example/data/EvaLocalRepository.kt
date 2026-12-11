@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -14,14 +15,23 @@ import com.example.ai.ScanSpeed
 import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.IOException
 
 private val Context.evaPrefsDataStore: DataStore<Preferences> by preferencesDataStore(name = "eva_glasses_prefs")
 
+data class EvaMemoryNote(
+    val text: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
 /**
- * Lightweight DataStore-backed preferences repository for Eva Smart Glasses.
- * Stores language, auto-scan speed, voice toggle, and optional wake-word toggle.
+ * Lightweight DataStore-backed preferences & local notes repository for Eva Smart Glasses.
+ * - Wake word is enabled by default for hands-free AR glasses experience.
+ * - Stores language, translation pair, scan speed, voice, boxes visibility, live audio toggle, and local memory notes.
  */
 class EvaLocalRepository(context: Context) {
 
@@ -32,6 +42,12 @@ class EvaLocalRepository(context: Context) {
         val SCAN_SPEED = stringPreferencesKey("eva_scan_speed")
         val VOICE_ENABLED = booleanPreferencesKey("eva_voice_enabled")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("eva_wake_word_enabled")
+        val SHOW_BOXES = booleanPreferencesKey("eva_show_boxes")
+        val LIVE_AUDIO_ENABLED = booleanPreferencesKey("eva_live_audio_enabled")
+        val TRANSLATE_SOURCE = stringPreferencesKey("eva_translate_source")
+        val TRANSLATE_TARGET = stringPreferencesKey("eva_translate_target")
+        val MEMORY_NOTES_JSON = stringPreferencesKey("eva_memory_notes_json")
+        val RATIONALE_SHOWN = booleanPreferencesKey("eva_perm_rationale_shown")
     }
 
     val settingsFlow: Flow<EvaSettings> = dataStore.data
@@ -48,8 +64,21 @@ class EvaLocalRepository(context: Context) {
                 language = EvaLanguage.fromStorageKey(prefs[Keys.LANGUAGE]),
                 scanSpeed = ScanSpeed.fromStorageKey(prefs[Keys.SCAN_SPEED]),
                 voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
-                wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false
+                wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
+                showBoxes = prefs[Keys.SHOW_BOXES] ?: true,
+                liveAudioEnabled = prefs[Keys.LIVE_AUDIO_ENABLED] ?: true,
+                translateSource = prefs[Keys.TRANSLATE_SOURCE] ?: "Hinglish",
+                translateTarget = prefs[Keys.TRANSLATE_TARGET] ?: "English",
+                permissionRationaleShown = prefs[Keys.RATIONALE_SHOWN] ?: false
             )
+        }
+
+    val notesFlow: Flow<List<EvaMemoryNote>> = dataStore.data
+        .catch { err ->
+            if (err is IOException) emit(emptyPreferences()) else throw err
+        }
+        .map { prefs ->
+            parseNotesJson(prefs[Keys.MEMORY_NOTES_JSON])
         }
 
     suspend fun setLanguage(language: EvaLanguage) {
@@ -68,11 +97,78 @@ class EvaLocalRepository(context: Context) {
         updatePrefs { it[Keys.WAKE_WORD_ENABLED] = enabled }
     }
 
-    private suspend fun updatePrefs(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
+    suspend fun setShowBoxes(show: Boolean) {
+        updatePrefs { it[Keys.SHOW_BOXES] = show }
+    }
+
+    suspend fun setLiveAudioEnabled(enabled: Boolean) {
+        updatePrefs { it[Keys.LIVE_AUDIO_ENABLED] = enabled }
+    }
+
+    suspend fun setTranslatePair(source: String, target: String) {
+        updatePrefs {
+            it[Keys.TRANSLATE_SOURCE] = source.trim().ifBlank { "Hinglish" }
+            it[Keys.TRANSLATE_TARGET] = target.trim().ifBlank { "English" }
+        }
+    }
+
+    suspend fun markPermissionRationaleShown() {
+        updatePrefs { it[Keys.RATIONALE_SHOWN] = true }
+    }
+
+    suspend fun addMemoryNote(noteText: String): List<EvaMemoryNote> {
+        val clean = noteText.trim().take(240)
+        if (clean.isEmpty()) return getMemoryNotes()
+        var updated: List<EvaMemoryNote> = emptyList()
+        updatePrefs { prefs ->
+            val current = parseNotesJson(prefs[Keys.MEMORY_NOTES_JSON]).toMutableList()
+            current.add(0, EvaMemoryNote(text = clean, createdAtMs = System.currentTimeMillis()))
+            updated = current.take(MAX_MEMORY_NOTES)
+            prefs[Keys.MEMORY_NOTES_JSON] = serializeNotesJson(updated)
+        }
+        return updated
+    }
+
+    suspend fun getMemoryNotes(): List<EvaMemoryNote> {
+        return runCatching { notesFlow.first() }.getOrDefault(emptyList())
+    }
+
+    private suspend fun updatePrefs(block: (MutablePreferences) -> Unit) {
         runCatching {
             dataStore.edit(block)
         }.onFailure { err ->
             EvaLogger.warn("DATA", "prefs_write_error", throwable = err)
+        }
+    }
+
+    companion object {
+        private const val MAX_MEMORY_NOTES = 25
+
+        internal fun parseNotesJson(raw: String?): List<EvaMemoryNote> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                val list = ArrayList<EvaMemoryNote>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val text = obj.optString("text", "").trim()
+                    if (text.isNotEmpty()) {
+                        list.add(EvaMemoryNote(text = text, createdAtMs = obj.optLong("ts", 0L)))
+                    }
+                }
+                list
+            }.getOrDefault(emptyList())
+        }
+
+        internal fun serializeNotesJson(notes: List<EvaMemoryNote>): String {
+            val arr = JSONArray()
+            for (note in notes) {
+                arr.put(JSONObject().apply {
+                    put("text", note.text)
+                    put("ts", note.createdAtMs)
+                })
+            }
+            return arr.toString()
         }
     }
 }

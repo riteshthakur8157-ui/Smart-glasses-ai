@@ -2,6 +2,7 @@ package com.example.hardware
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -15,29 +16,39 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Voice input manager built on Android SpeechRecognizer.
- * - Default mode: reliable Tap-to-Talk (push-to-talk) in hi-IN with automatic en-IN fallback.
- * - Optional mode: passive "Hey Eva" wake-word standby (disabled by default).
- * - Fires [onUserStartedTalking] the moment speech starts so Eva immediately stops speaking.
+ * Always-on hands-free wake-word ("Eva", "ईवा", "Hey Eva", "Ok Eva") and command recognizer
+ * built on Android SpeechRecognizer:
+ * - Enabled by default for AR smart glasses hands-free operation.
+ * - Mutes notification/system beep streams cleanly during silent standby restarts and restores immediately.
+ * - Matches wake word in BOTH partial and final results so Eva interrupts speech, plays a soft chime,
+ *   shows "Hi, I'm listening", and captures the command for ~6 seconds.
+ * - Supports continuous Live Translate capture mode and yields cleanly when Gemini Live Audio holds the mic.
  */
 class SpeechWakeWordManager(
     context: Context,
     private val onUserStartedTalking: () -> Unit,
+    private val onWakeWordDetected: () -> Unit,
     private val onVoiceQueryCaptured: (String) -> Unit,
     private val onVoiceError: (String) -> Unit
 ) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isDestroyed = false
-    private var wakeWordEnabled = false
-    private var isPushToTalkActive = false
+    private var wakeWordEnabled = true
+    private var isActiveCommandCapture = false
+    private var isContinuousTranslateMode = false
+    private var isExternalAudioCaptureActive = false
     private var isEvaSpeaking = false
     private var isAppForeground = true
     private var currentLanguage = EvaLanguage.HINGLISH
+    private var continuousLocaleTag: String? = null
     private var triedLocaleFallback = false
     private var consecutiveStandbyErrors = 0
+    private var wakeTriggeredInCurrentUtterance = false
+    private var beepStreamsMutedByUs = false
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -45,57 +56,94 @@ class SpeechWakeWordManager(
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
 
+    private val _wakeWordState = MutableStateFlow("STANDBY")
+    val wakeWordState: StateFlow<String> = _wakeWordState.asStateFlow()
+
     private val restartStandbyRunnable = Runnable {
-        if (!isDestroyed && isAppForeground && wakeWordEnabled && !isPushToTalkActive && !isEvaSpeaking) {
-            startRecognizerInternal(
-                localeTag = currentLanguage.speechLocaleTag,
-                forPushToTalk = false
-            )
+        if (!isDestroyed && isAppForeground && !isActiveCommandCapture && !isExternalAudioCaptureActive && !isEvaSpeaking) {
+            if (isContinuousTranslateMode) {
+                startRecognizerInternal(
+                    localeTag = continuousLocaleTag ?: currentLanguage.speechLocaleTag,
+                    activeCommand = false,
+                    silentStandby = true
+                )
+            } else if (wakeWordEnabled) {
+                startRecognizerInternal(
+                    localeTag = currentLanguage.speechLocaleTag,
+                    activeCommand = false,
+                    silentStandby = true
+                )
+            }
         }
     }
 
-    private val pushToTalkWatchdogRunnable = Runnable {
-        if (!isDestroyed && isPushToTalkActive) {
-            EvaLogger.warn("SPEECH", "ptt_watchdog_reset")
-            isPushToTalkActive = false
+    private val activeWindowWatchdogRunnable = Runnable {
+        if (!isDestroyed && isActiveCommandCapture) {
+            EvaLogger.info("SPEECH", "active_command_window_elapsed")
+            val partial = _partialTranscript.value.trim()
+            isActiveCommandCapture = false
             _isListening.value = false
             _partialTranscript.value = ""
-            runCatching { speechRecognizer?.cancel() }
+            runCatching { speechRecognizer?.stopListening() }
+            if (partial.isNotEmpty()) {
+                onVoiceQueryCaptured(partial)
+            } else {
+                updateWakeState()
+                scheduleStandbyRestart(600L)
+            }
         }
     }
 
+    private val unmuteBeepStreamsRunnable = Runnable {
+        restoreBeepStreamsIfMuted()
+    }
+
+    /**
+     * Opens the ~6-second active command capture window (triggered by wake word or screen tap).
+     */
     fun startPushToTalk(language: EvaLanguage) {
         if (isDestroyed) return
         currentLanguage = language
         triedLocaleFallback = false
         mainHandler.post {
-            if (isDestroyed) return@post
+            if (isDestroyed || isExternalAudioCaptureActive) return@post
             mainHandler.removeCallbacks(restartStandbyRunnable)
-            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
+            mainHandler.removeCallbacks(activeWindowWatchdogRunnable)
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                isPushToTalkActive = false
+                isActiveCommandCapture = false
                 _isListening.value = false
+                updateWakeState()
                 onVoiceError("Speech recognition unavailable on this device.")
                 return@post
             }
             onUserStartedTalking()
-            isPushToTalkActive = true
+            isActiveCommandCapture = true
+            wakeTriggeredInCurrentUtterance = false
             _partialTranscript.value = ""
-            mainHandler.postDelayed(pushToTalkWatchdogRunnable, 8_000L)
-            startRecognizerInternal(localeTag = language.speechLocaleTag, forPushToTalk = true)
+            _isListening.value = true
+            _wakeWordState.value = "LISTENING"
+            mainHandler.postDelayed(activeWindowWatchdogRunnable, ACTIVE_COMMAND_WINDOW_MS)
+            startRecognizerInternal(
+                localeTag = language.speechLocaleTag,
+                activeCommand = true,
+                silentStandby = true
+            )
         }
     }
 
     fun cancelListening() {
         mainHandler.post {
             mainHandler.removeCallbacks(restartStandbyRunnable)
-            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
-            isPushToTalkActive = false
+            mainHandler.removeCallbacks(activeWindowWatchdogRunnable)
+            isActiveCommandCapture = false
+            wakeTriggeredInCurrentUtterance = false
             _isListening.value = false
             _partialTranscript.value = ""
             runCatching { speechRecognizer?.cancel() }
-            if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
-                scheduleStandbyRestart(900L)
+            restoreBeepStreamsIfMuted()
+            updateWakeState()
+            if ((wakeWordEnabled || isContinuousTranslateMode) && isAppForeground && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                scheduleStandbyRestart(700L)
             }
         }
     }
@@ -105,15 +153,51 @@ class SpeechWakeWordManager(
         mainHandler.post {
             wakeWordEnabled = enabled
             mainHandler.removeCallbacks(restartStandbyRunnable)
-            if (enabled) {
+            updateWakeState()
+            if (enabled || isContinuousTranslateMode) {
                 consecutiveStandbyErrors = 0
-                if (isAppForeground && !isPushToTalkActive && !isEvaSpeaking) {
-                    scheduleStandbyRestart(500L)
+                if (isAppForeground && !isActiveCommandCapture && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                    scheduleStandbyRestart(350L)
                 }
-            } else if (!isPushToTalkActive) {
+            } else if (!isActiveCommandCapture) {
                 _isListening.value = false
                 runCatching { speechRecognizer?.cancel() }
+                restoreBeepStreamsIfMuted()
             }
+        }
+    }
+
+    fun setContinuousCaptureMode(enabled: Boolean, localeTag: String? = null) {
+        mainHandler.post {
+            isContinuousTranslateMode = enabled
+            continuousLocaleTag = localeTag
+            mainHandler.removeCallbacks(restartStandbyRunnable)
+            updateWakeState()
+            if (enabled && isAppForeground && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                isActiveCommandCapture = false
+                scheduleStandbyRestart(250L)
+            } else if (!enabled && !wakeWordEnabled && !isActiveCommandCapture) {
+                runCatching { speechRecognizer?.cancel() }
+                restoreBeepStreamsIfMuted()
+            }
+        }
+    }
+
+    fun setExternalAudioCaptureActive(active: Boolean) {
+        mainHandler.post {
+            isExternalAudioCaptureActive = active
+            mainHandler.removeCallbacks(restartStandbyRunnable)
+            mainHandler.removeCallbacks(activeWindowWatchdogRunnable)
+            if (active) {
+                isActiveCommandCapture = false
+                _isListening.value = false
+                _partialTranscript.value = ""
+                runCatching { speechRecognizer?.cancel() }
+                restoreBeepStreamsIfMuted()
+            } else if ((wakeWordEnabled || isContinuousTranslateMode) && isAppForeground && !isEvaSpeaking) {
+                scheduleStandbyRestart(500L)
+            }
+            updateWakeState()
         }
     }
 
@@ -126,13 +210,15 @@ class SpeechWakeWordManager(
             isEvaSpeaking = speaking
             if (speaking) {
                 mainHandler.removeCallbacks(restartStandbyRunnable)
-                if (!isPushToTalkActive) {
+                if (!isActiveCommandCapture) {
                     _isListening.value = false
                     runCatching { speechRecognizer?.cancel() }
+                    restoreBeepStreamsIfMuted()
                 }
-            } else if (wakeWordEnabled && isAppForeground && !isPushToTalkActive) {
-                scheduleStandbyRestart(700L)
+            } else if ((wakeWordEnabled || isContinuousTranslateMode) && isAppForeground && !isActiveCommandCapture && !isExternalAudioCaptureActive) {
+                scheduleStandbyRestart(450L)
             }
+            updateWakeState()
         }
     }
 
@@ -140,15 +226,18 @@ class SpeechWakeWordManager(
         mainHandler.post {
             isAppForeground = foreground
             mainHandler.removeCallbacks(restartStandbyRunnable)
-            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
+            mainHandler.removeCallbacks(activeWindowWatchdogRunnable)
             if (!foreground) {
-                isPushToTalkActive = false
+                isActiveCommandCapture = false
+                wakeTriggeredInCurrentUtterance = false
                 _isListening.value = false
                 _partialTranscript.value = ""
                 runCatching { speechRecognizer?.cancel() }
-            } else if (wakeWordEnabled && !isPushToTalkActive && !isEvaSpeaking) {
-                scheduleStandbyRestart(600L)
+                restoreBeepStreamsIfMuted()
+            } else if ((wakeWordEnabled || isContinuousTranslateMode) && !isActiveCommandCapture && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                scheduleStandbyRestart(450L)
             }
+            updateWakeState()
         }
     }
 
@@ -156,8 +245,9 @@ class SpeechWakeWordManager(
         isDestroyed = true
         mainHandler.post {
             mainHandler.removeCallbacks(restartStandbyRunnable)
-            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
-            isPushToTalkActive = false
+            mainHandler.removeCallbacks(activeWindowWatchdogRunnable)
+            mainHandler.removeCallbacks(unmuteBeepStreamsRunnable)
+            isActiveCommandCapture = false
             _isListening.value = false
             _partialTranscript.value = ""
             runCatching {
@@ -165,6 +255,20 @@ class SpeechWakeWordManager(
                 speechRecognizer?.destroy()
             }
             speechRecognizer = null
+            restoreBeepStreamsIfMuted()
+            _wakeWordState.value = "OFF"
+        }
+    }
+
+    private fun updateWakeState() {
+        _wakeWordState.value = when {
+            isExternalAudioCaptureActive -> "LIVE_AUDIO"
+            isActiveCommandCapture -> "LISTENING"
+            isContinuousTranslateMode -> "LIVE_TRANSLATE"
+            !wakeWordEnabled -> "OFF"
+            isEvaSpeaking -> "PAUSED_SPEAKING"
+            !isAppForeground -> "BG"
+            else -> "STANDBY"
         }
     }
 
@@ -177,12 +281,40 @@ class SpeechWakeWordManager(
         return speechRecognizer
     }
 
-    private fun startRecognizerInternal(localeTag: String, forPushToTalk: Boolean) {
-        if (isDestroyed || !isAppForeground) return
+    private fun muteBeepStreamsTemporarily() {
+        val am = audioManager ?: return
+        if (beepStreamsMutedByUs) return
+        runCatching {
+            am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+            am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+            beepStreamsMutedByUs = true
+            mainHandler.removeCallbacks(unmuteBeepStreamsRunnable)
+            mainHandler.postDelayed(unmuteBeepStreamsRunnable, 900L)
+        }
+    }
+
+    private fun restoreBeepStreamsIfMuted() {
+        mainHandler.removeCallbacks(unmuteBeepStreamsRunnable)
+        if (!beepStreamsMutedByUs) return
+        val am = audioManager ?: return
+        runCatching {
+            am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+            am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+        }
+        beepStreamsMutedByUs = false
+    }
+
+    private fun startRecognizerInternal(
+        localeTag: String,
+        activeCommand: Boolean,
+        silentStandby: Boolean
+    ) {
+        if (isDestroyed || !isAppForeground || isExternalAudioCaptureActive) return
         val recognizer = ensureRecognizer() ?: run {
-            if (forPushToTalk) {
-                isPushToTalkActive = false
+            if (activeCommand) {
+                isActiveCommandCapture = false
                 _isListening.value = false
+                updateWakeState()
                 onVoiceError("Voice input unavailable.")
             }
             return
@@ -194,43 +326,54 @@ class SpeechWakeWordManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            if (forPushToTalk) {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
-            }
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (activeCommand) 1_600L else 1_200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (activeCommand) 1_100L else 900L)
+        }
+
+        if (silentStandby) {
+            muteBeepStreamsTemporarily()
         }
 
         runCatching {
             recognizer.cancel()
             recognizer.startListening(intent)
-            _isListening.value = forPushToTalk
+            _isListening.value = activeCommand || isContinuousTranslateMode
+            updateWakeState()
         }.onFailure { err ->
             EvaLogger.warn("SPEECH", "start_listening_failed", throwable = err)
-            isPushToTalkActive = false
+            restoreBeepStreamsIfMuted()
+            isActiveCommandCapture = false
             _isListening.value = false
-            if (forPushToTalk) {
+            updateWakeState()
+            if (activeCommand) {
                 onVoiceError("Could not start microphone.")
-            } else if (wakeWordEnabled) {
-                scheduleStandbyRestart(2_500L)
+            } else if (wakeWordEnabled || isContinuousTranslateMode) {
+                scheduleStandbyRestart(2_000L)
             }
         }
     }
 
     private fun scheduleStandbyRestart(delayMs: Long) {
-        if (isDestroyed || !wakeWordEnabled || !isAppForeground || isPushToTalkActive || isEvaSpeaking) return
+        if (isDestroyed || (!wakeWordEnabled && !isContinuousTranslateMode) ||
+            !isAppForeground || isActiveCommandCapture || isEvaSpeaking || isExternalAudioCaptureActive
+        ) {
+            return
+        }
         mainHandler.removeCallbacks(restartStandbyRunnable)
         mainHandler.postDelayed(restartStandbyRunnable, delayMs)
     }
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            if (isPushToTalkActive) {
+            // Unmute beep streams shortly after Android plays its start tone
+            mainHandler.postDelayed(unmuteBeepStreamsRunnable, 220L)
+            if (isActiveCommandCapture || isContinuousTranslateMode) {
                 _isListening.value = true
             }
         }
 
         override fun onBeginningOfSpeech() {
-            if (isPushToTalkActive) {
+            if (isActiveCommandCapture || isContinuousTranslateMode) {
                 onUserStartedTalking()
             }
         }
@@ -239,35 +382,56 @@ class SpeechWakeWordManager(
         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
         override fun onEndOfSpeech() {
-            if (isPushToTalkActive) {
+            if (isActiveCommandCapture) {
                 _isListening.value = false
             }
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val snippet = matches?.firstOrNull()?.trim().orEmpty()
-            if (snippet.isNotEmpty() && isPushToTalkActive) {
+            val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            val snippet = matches.firstOrNull()?.trim().orEmpty()
+            if (snippet.isEmpty()) return
+
+            if (isActiveCommandCapture || isContinuousTranslateMode) {
                 _partialTranscript.value = snippet
+                return
+            }
+
+            // Standby wake-word matching on partial results for snappy response!
+            val wakeTrailing = extractWakeWordCommand(matches)
+            if (wakeTrailing != null && !wakeTriggeredInCurrentUtterance) {
+                wakeTriggeredInCurrentUtterance = true
+                _wakeWordState.value = "WAKE_TRIGGERED"
+                onUserStartedTalking()
+                onWakeWordDetected()
+                _isListening.value = true
+                _partialTranscript.value = wakeTrailing
+            } else if (wakeTriggeredInCurrentUtterance && wakeTrailing != null) {
+                _partialTranscript.value = wakeTrailing
             }
         }
 
         override fun onResults(results: Bundle?) {
-            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
+            mainHandler.removeCallbacks(activeWindowWatchdogRunnable)
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
             val best = matches.firstOrNull()?.trim().orEmpty()
-            val wasPtt = isPushToTalkActive
-            isPushToTalkActive = false
+            val wasActive = isActiveCommandCapture
+            val hadWakePartial = wakeTriggeredInCurrentUtterance
+            isActiveCommandCapture = false
+            wakeTriggeredInCurrentUtterance = false
             _isListening.value = false
             _partialTranscript.value = ""
             consecutiveStandbyErrors = 0
 
-            if (wasPtt) {
+            if (wasActive || isContinuousTranslateMode) {
                 if (best.isNotEmpty()) {
-                    onVoiceQueryCaptured(best)
+                    // Strip leading wake word if user repeated it inside active capture window
+                    val cleaned = extractWakeWordCommand(matches)?.takeIf { it.isNotBlank() } ?: best
+                    onVoiceQueryCaptured(cleaned)
                 }
-                if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
-                    scheduleStandbyRestart(1_200L)
+                updateWakeState()
+                if ((wakeWordEnabled || isContinuousTranslateMode) && isAppForeground && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                    scheduleStandbyRestart(650L)
                 }
                 return
             }
@@ -275,61 +439,83 @@ class SpeechWakeWordManager(
             // Standby wake-word mode
             val wakeMatch = extractWakeWordCommand(matches)
             if (wakeMatch != null) {
-                onUserStartedTalking()
+                if (!hadWakePartial) {
+                    onUserStartedTalking()
+                    onWakeWordDetected()
+                }
                 if (wakeMatch.isNotBlank()) {
                     onVoiceQueryCaptured(wakeMatch)
+                    updateWakeState()
+                    if (wakeWordEnabled && isAppForeground && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                        scheduleStandbyRestart(900L)
+                    }
+                    return
                 } else {
-                    // User only said "Hey Eva" — open active listening for the actual question
+                    // Wearer said "Eva" / "Hey Eva" -> open 6-second active command capture window
                     startPushToTalk(currentLanguage)
                     return
                 }
+            } else if (hadWakePartial) {
+                // Partial matched "Eva" but final didn't include trailing command -> open 6s command window
+                startPushToTalk(currentLanguage)
+                return
             }
 
-            if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
-                scheduleStandbyRestart(1_000L)
+            updateWakeState()
+            if (wakeWordEnabled && isAppForeground && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                scheduleStandbyRestart(450L)
             }
         }
 
         override fun onError(error: Int) {
-            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
-            val wasPtt = isPushToTalkActive
+            mainHandler.removeCallbacks(activeWindowWatchdogRunnable)
+            val wasActive = isActiveCommandCapture
+            val hadWakePartial = wakeTriggeredInCurrentUtterance
+            wakeTriggeredInCurrentUtterance = false
             _isListening.value = false
             _partialTranscript.value = ""
 
-            // Fallback from hi-IN to en-IN once if language pack/recognition failed in PTT mode
-            if (wasPtt && !triedLocaleFallback && currentLanguage.speechLocaleTag == "hi-IN" &&
+            if (wasActive && !triedLocaleFallback && currentLanguage.speechLocaleTag == "hi-IN" &&
                 (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                    error == SpeechRecognizer.ERROR_NO_MATCH)
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
             ) {
-                if (error != SpeechRecognizer.ERROR_NO_MATCH) {
-                    triedLocaleFallback = true
-                    EvaLogger.info("SPEECH", "fallback_to_en_in", "error" to error)
-                    mainHandler.postDelayed(pushToTalkWatchdogRunnable, 8_000L)
-                    startRecognizerInternal(localeTag = "en-IN", forPushToTalk = true)
-                    return
-                }
+                triedLocaleFallback = true
+                EvaLogger.info("SPEECH", "fallback_to_en_in", "error" to error)
+                mainHandler.postDelayed(activeWindowWatchdogRunnable, ACTIVE_COMMAND_WINDOW_MS)
+                startRecognizerInternal(localeTag = "en-IN", activeCommand = true, silentStandby = true)
+                return
             }
 
-            isPushToTalkActive = false
+            isActiveCommandCapture = false
 
-            if (wasPtt) {
+            // If wake word triggered in partial results right before silence timeout, open 6s command capture!
+            if (!wasActive && hadWakePartial &&
+                (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+            ) {
+                startPushToTalk(currentLanguage)
+                return
+            }
+
+            updateWakeState()
+
+            if (wasActive) {
                 if (error != SpeechRecognizer.ERROR_NO_MATCH &&
                     error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
                     error != SpeechRecognizer.ERROR_CLIENT
                 ) {
-                    EvaLogger.warn("SPEECH", "ptt_error", "code" to error)
+                    EvaLogger.warn("SPEECH", "active_error", "code" to error)
                     onVoiceError(mapErrorCode(error))
                 }
-                if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
-                    scheduleStandbyRestart(1_200L)
+                if ((wakeWordEnabled || isContinuousTranslateMode) && isAppForeground && !isEvaSpeaking && !isExternalAudioCaptureActive) {
+                    scheduleStandbyRestart(700L)
                 }
-            } else if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
+            } else if ((wakeWordEnabled || isContinuousTranslateMode) && isAppForeground && !isEvaSpeaking && !isExternalAudioCaptureActive) {
                 consecutiveStandbyErrors = (consecutiveStandbyErrors + 1).coerceAtMost(6)
                 val backoff = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 900L
-                    else -> 1_500L * consecutiveStandbyErrors
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 450L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 900L
+                    else -> 1_200L * consecutiveStandbyErrors
                 }
                 scheduleStandbyRestart(backoff)
             }
@@ -339,14 +525,16 @@ class SpeechWakeWordManager(
     }
 
     companion object {
+        const val ACTIVE_COMMAND_WINDOW_MS = 6_000L
+
         private val WAKE_WORD_REGEX = Regex(
-            pattern = "(?iu)(?:^|[\\s,?!।])(?:hey|hi|ok|okay|hello|हे|हाय)?\\s*(?:eva|eeva|iva|ईवा|एवा)(?=$|[\\s,?!।])[,\\s]*",
+            pattern = "(?iu)(?:^|[\\s,?!।])(?:hey|hi|ok|okay|hello|हे|हाय|ओके)?\\s*(?:eva|eeva|iva|eava|ईवा|एवा|इवा)(?=$|[\\s,?!।])[,\\s]*",
             options = setOf(RegexOption.IGNORE_CASE)
         )
 
         /**
-         * Returns the trailing question if a wake word was spoken (or empty string if only "Hey Eva" was heard),
-         * or null if no wake word appeared in any hypothesis.
+         * Returns the trailing command if a wake word ("eva", "ईवा", "hey eva", "ok eva") was spoken
+         * (or empty string if only the wake word was heard), or null if no wake word appeared.
          */
         fun extractWakeWordCommand(candidates: List<String>): String? {
             for (candidate in candidates) {

@@ -5,18 +5,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Tolerant parser for Eva's Gemini JSON output:
+ * Tolerant parser for Eva's Gemini JSON output (auto-scan, intent routing, OCR, and live translate):
  * - Strips markdown ```json fences and surrounding text
- * - Accepts "box_2d", "bounding_box", or "box"
- * - Accepts coordinates in 0..1000 or 0..1 (numbers or numeric strings)
+ * - Parses {intent, args, speech, caption, objects, ocr_text, ocr_translation, source_text, translated_text, safety_alert}
+ * - Accepts "box_2d", "bounding_box", or "box" in 0..1000 or 0..1 (optional)
  * - Never drops valid objects when another object in the array is malformed
- * - Logs raw payload and throws EvaInvalidResponseException("JSON samajh nahi aaya") on failure
  */
 object EvaResponseParser {
 
     private const val MAX_OBJECTS = 5
-    private const val MAX_CAPTION_WORDS = 8
-    private const val MAX_SPEECH_CHARS = 320
+    private const val MAX_CAPTION_WORDS = 24
+    private const val MAX_SPEECH_CHARS = 360
 
     fun parseResponse(rawText: String?): EvaAiResponse {
         val raw = rawText?.trim().orEmpty()
@@ -71,6 +70,13 @@ object EvaResponseParser {
     }
 
     private fun buildFromJson(json: JSONObject, recovered: Boolean, rawPayload: String): EvaAiResponse {
+        val rawIntent = json.optString("intent", "")
+            .trim()
+            .lowercase()
+            .takeIf { it.isNotEmpty() && it != "null" }
+
+        val argsMap = parseArgs(json.optJSONObject("args"))
+
         val rawSpeech = json.optString("speech", "")
             .ifBlank { json.optString("spoken_reply", "") }
             .trim()
@@ -97,6 +103,14 @@ object EvaResponseParser {
             .ifBlank { json.optString("answer", "") }
             .trim()
             .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val rawSourceText = json.optString("source_text", "")
+            .ifBlank { argsMap["source_text"].orEmpty() }
+            .trim()
+            .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val rawTranslatedText = json.optString("translated_text", "")
+            .ifBlank { argsMap["translated_text"].orEmpty() }
+            .trim()
+            .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
 
         val objectsArray = json.optJSONArray("objects")
             ?: json.optJSONArray("detections")
@@ -104,12 +118,13 @@ object EvaResponseParser {
         val objects = parseObjects(objectsArray)
 
         val speech = sanitizeSpeech(
-            rawSpeech.ifBlank { rawSafety.orEmpty() }
+            rawSpeech.ifBlank { rawTranslatedText.orEmpty() }.ifBlank { rawSafety.orEmpty() }
         )
         val caption = clampCaption(
             when {
                 rawCaption.isNotBlank() && !rawCaption.equals("null", ignoreCase = true) -> rawCaption
                 rawSafety != null -> rawSafety
+                rawTranslatedText != null -> rawTranslatedText
                 speech.isNotBlank() -> speech
                 rawExplanation != null -> rawExplanation
                 rawOcrText != null -> "Text: $rawOcrText"
@@ -118,7 +133,9 @@ object EvaResponseParser {
             }
         )
 
-        if (speech.isBlank() && caption.isBlank() && objects.isEmpty() && rawSafety == null && rawOcrText == null && rawExplanation == null) {
+        if (speech.isBlank() && caption.isBlank() && objects.isEmpty() && rawSafety == null &&
+            rawOcrText == null && rawExplanation == null && rawIntent == null
+        ) {
             EvaLogger.error("AI", "json_parse_failed", "reason" to "no_fields", "raw" to rawPayload.take(400))
             throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = rawPayload)
         }
@@ -131,8 +148,27 @@ object EvaResponseParser {
             isRecoveredFallback = recovered,
             ocrText = rawOcrText,
             ocrTranslation = rawOcrTranslation,
-            explanation = rawExplanation
+            explanation = rawExplanation,
+            intent = rawIntent,
+            args = argsMap,
+            sourceText = rawSourceText,
+            translatedText = rawTranslatedText
         )
+    }
+
+    private fun parseArgs(argsObj: JSONObject?): Map<String, String> {
+        if (argsObj == null) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        val keys = argsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next() ?: continue
+            if (argsObj.isNull(k)) continue
+            val v = argsObj.opt(k)?.toString()?.trim().orEmpty()
+            if (v.isNotEmpty() && !v.equals("null", ignoreCase = true)) {
+                map[k.lowercase()] = v
+            }
+        }
+        return map
     }
 
     private fun parseObjects(array: JSONArray?): List<DetectedObject> {
@@ -142,7 +178,6 @@ object EvaResponseParser {
 
         for (i in 0 until array.length()) {
             if (results.size >= MAX_OBJECTS) break
-            // Never drop other valid objects if one entry is malformed
             val parsedItem = runCatching {
                 val item = array.optJSONObject(i) ?: return@runCatching null
                 val rawLabel = item.optString("label", "")
@@ -177,7 +212,6 @@ object EvaResponseParser {
                     .trim()
                     .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
 
-                // Bounding boxes are OPTIONAL!
                 val boxArray = item.optJSONArray("box_2d")
                     ?: item.optJSONArray("bounding_box")
                     ?: item.optJSONArray("box")

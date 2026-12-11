@@ -32,16 +32,16 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Natural speech output manager for Eva Smart Glasses.
+ * Natural speech & low-latency audio output manager for Eva Smart Glasses.
  *
  * Primary path:
- * - Synthesizes warm female speech via Gemini TTS (`gemini-2.5-flash-preview-tts`, 24 kHz 16-bit mono PCM)
- * - Streams sentence-by-sentence with next-sentence prefetching for low latency
- * - Caches synthesized PCM audio in an in-memory LRU cache for instant playback of repeated phrases
+ * - Synthesizes warm female speech via Gemini TTS (`gemini-2.5-flash-preview-tts` / latest resolved TTS,
+ *   24 kHz 16-bit mono PCM) with sentence-by-sentence prefetching for a fast first word.
+ * - Direct streaming 24 kHz PCM playback for Gemini Live Audio-to-Audio sessions with instant barge-in flush.
+ * - Synthesized soft wake chime, command ack chime, and safety alert chime (zero external audio asset files).
  *
  * Offline / error fallback:
- * - Android TextToSpeech using the best on-device (non-network-required) hi-IN / en-IN voice
- *   at natural rate (~0.97f) and pitch (1.0f).
+ * - Android TextToSpeech using the best on-device (non-network-required) hi-IN / en-IN voice.
  */
 class EvaTtsManager(
     context: Context,
@@ -62,6 +62,11 @@ class EvaTtsManager(
     private var activeAudioTrack: AudioTrack? = null
 
     private val audioTrackLock = Any()
+
+    // Dedicated low-latency AudioTrack for real-time Gemini Live Audio-to-Audio playback
+    private val liveTrackLock = Any()
+    @Volatile
+    private var liveAudioTrack: AudioTrack? = null
 
     // Thread-safe LRU cache for synthesized 24kHz PCM phrases
     private val pcmCacheLock = Any()
@@ -157,6 +162,28 @@ class EvaTtsManager(
     }
 
     /**
+     * Plays a soft warm ascending wake chime when "Eva" wake word triggers.
+     */
+    fun playWakeChime() {
+        if (isShutDown) return
+        val gen = speechGeneration.get()
+        scope.launch {
+            playPcmBlocking(generateWakeChimePcm(), gen)
+        }
+    }
+
+    /**
+     * Plays a subtle short confirmation blip when a voice command is received.
+     */
+    fun playCommandAckChime() {
+        if (isShutDown) return
+        val gen = speechGeneration.get()
+        scope.launch {
+            playPcmBlocking(generateCommandAckChimePcm(), gen)
+        }
+    }
+
+    /**
      * Plays a crisp, distinctive two-tone safety alert chime without needing audio assets.
      */
     fun playSafetyAlertTone() {
@@ -168,16 +195,69 @@ class EvaTtsManager(
     }
 
     /**
-     * Immediately halts all Gemini AudioTrack playback and offline Android TTS.
+     * Direct low-latency 24kHz PCM chunk writer for real-time Gemini Live Audio-to-Audio playback.
+     */
+    fun enqueueLivePcmChunk(pcm24kMono: ByteArray) {
+        if (isShutDown || pcm24kMono.isEmpty()) return
+        synchronized(liveTrackLock) {
+            val track = ensureLiveAudioTrackLocked() ?: return
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                runCatching { track.play() }
+            }
+            _isSpeaking.value = true
+            runCatching {
+                track.write(pcm24kMono, 0, pcm24kMono.size, AudioTrack.WRITE_BLOCKING)
+            }
+        }
+    }
+
+    /**
+     * Immediately flushes buffered Gemini Live audio when the wearer barges in.
+     */
+    fun flushLiveAudioStream() {
+        synchronized(liveTrackLock) {
+            liveAudioTrack?.let { track ->
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                    }
+                    track.flush()
+                }
+            }
+        }
+        _isSpeaking.value = false
+    }
+
+    fun stopLiveAudioStream() {
+        synchronized(liveTrackLock) {
+            liveAudioTrack?.let { track ->
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                        track.flush()
+                        track.stop()
+                    }
+                    track.release()
+                }
+            }
+            liveAudioTrack = null
+        }
+        _isSpeaking.value = false
+    }
+
+    /**
+     * Immediately halts all Gemini AudioTrack playback, Live audio playback, and offline Android TTS.
      */
     fun stop() {
         stopInternal()
+        flushLiveAudioStream()
         _isSpeaking.value = false
     }
 
     fun shutdown() {
         isShutDown = true
         stopInternal()
+        stopLiveAudioStream()
         _isSpeaking.value = false
         scope.cancel()
         runCatching {
@@ -190,6 +270,47 @@ class EvaTtsManager(
             pcmCache.clear()
             totalCachedBytes = 0L
         }
+    }
+
+    private fun ensureLiveAudioTrackLocked(): AudioTrack? {
+        liveAudioTrack?.let { existing ->
+            if (existing.state == AudioTrack.STATE_INITIALIZED) return existing
+        }
+        val minBuf = runCatching {
+            AudioTrack.getMinBufferSize(
+                GEMINI_PCM_SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+        }.getOrDefault(-1)
+        if (minBuf <= 0) return null
+
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(GEMINI_PCM_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBuf * 2, WRITE_CHUNK_BYTES))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: return null
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return null
+        }
+        liveAudioTrack = track
+        return track
     }
 
     private fun stopInternal(): Long {
@@ -300,7 +421,6 @@ class EvaTtsManager(
                     offset += written
                 }
                 if (isGenerationActive(generation)) {
-                    // Wait briefly for hardware buffer tail to drain cleanly
                     val tailMs = ((minBuf.toFloat() / (GEMINI_PCM_SAMPLE_RATE * 2f)) * 1000f)
                         .toLong()
                         .coerceIn(40L, 180L)
@@ -418,9 +538,6 @@ class EvaTtsManager(
         private const val MAX_CACHE_BYTES = 4L * 1024L * 1024L
         private const val MAX_SINGLE_ENTRY_BYTES = 1024 * 1024
 
-        /**
-         * Splits spoken text into clean natural sentences (supporting English punctuation and Devanagari danda '।').
-         */
         fun splitIntoSentences(text: String): List<String> {
             val cleaned = EvaResponseParser.sanitizeSpeech(text)
             if (cleaned.isEmpty()) return emptyList()
@@ -441,9 +558,6 @@ class EvaTtsManager(
         fun containsDevanagari(text: String): Boolean =
             text.any { ch -> ch in '\u0900'..'\u097F' }
 
-        /**
-         * Selects the highest-quality local (non-network-required) voice matching hi-IN or en-IN.
-         */
         fun selectBestOfflineVoice(voices: Set<Voice>?, preferredLocale: Locale): Voice? {
             if (voices.isNullOrEmpty()) return null
             val offlineVoices = voices.filter { !it.isNetworkConnectionRequired }
@@ -471,7 +585,6 @@ class EvaTtsManager(
                 else -> return null
             }
 
-            // Prefer highest quality and female-named voices where present
             return pool.maxByOrNull { voice ->
                 val name = voice.name.lowercase(Locale.ROOT)
                 val femaleBonus = if (name.contains("female") || name.contains("-f-") || name.contains("hid")) 100 else 0
@@ -480,35 +593,66 @@ class EvaTtsManager(
         }
 
         /**
-         * Generates a short, clear two-pulse alert chime (24 kHz 16-bit mono PCM) for safety warnings.
+         * Soft, pleasant ascending two-note wake chime (24 kHz 16-bit mono PCM).
+         */
+        fun generateWakeChimePcm(): ByteArray {
+            val sr = GEMINI_PCM_SAMPLE_RATE
+            val n1 = (sr * 0.075).toInt()
+            val gap = (sr * 0.025).toInt()
+            val n2 = (sr * 0.11).toInt()
+            val pcm = ByteArray((n1 + gap + n2) * 2)
+            writeSinePulse(pcm, 0, n1, sr, 587.33, 0.28) // D5
+            writeSinePulse(pcm, n1 + gap, n2, sr, 880.0, 0.30) // A5
+            return pcm
+        }
+
+        /**
+         * Subtle 65ms acknowledgement blip when a command starts processing.
+         */
+        fun generateCommandAckChimePcm(): ByteArray {
+            val sr = GEMINI_PCM_SAMPLE_RATE
+            val n = (sr * 0.065).toInt()
+            val pcm = ByteArray(n * 2)
+            writeSinePulse(pcm, 0, n, sr, 739.99, 0.20) // F#5
+            return pcm
+        }
+
+        /**
+         * Short, clear two-pulse alert chime (24 kHz 16-bit mono PCM) for safety warnings.
          */
         fun generateSafetyAlertChimePcm(): ByteArray {
-            val sampleRate = GEMINI_PCM_SAMPLE_RATE
-            val pulse1Samples = (sampleRate * 0.09).toInt()
-            val gapSamples = (sampleRate * 0.04).toInt()
-            val pulse2Samples = (sampleRate * 0.12).toInt()
-            val totalSamples = pulse1Samples + gapSamples + pulse2Samples
-            val pcm = ByteArray(totalSamples * 2)
-
-            fun writeTone(startIdx: Int, count: Int, freqHz: Double, amplitude: Double) {
-                for (i in 0 until count) {
-                    val env = when {
-                        i < 160 -> i / 160.0
-                        i > count - 200 -> (count - i).coerceAtLeast(0) / 200.0
-                        else -> 1.0
-                    }
-                    val sample = (sin(2.0 * PI * freqHz * i / sampleRate) * amplitude * env * 32767.0)
-                        .toInt()
-                        .coerceIn(-32768, 32767)
-                    val byteIdx = (startIdx + i) * 2
-                    pcm[byteIdx] = (sample and 0xFF).toByte()
-                    pcm[byteIdx + 1] = ((sample ushr 8) and 0xFF).toByte()
-                }
-            }
-
-            writeTone(0, pulse1Samples, freqHz = 880.0, amplitude = 0.42)
-            writeTone(pulse1Samples + gapSamples, pulse2Samples, freqHz = 1175.0, amplitude = 0.48)
+            val sr = GEMINI_PCM_SAMPLE_RATE
+            val n1 = (sr * 0.09).toInt()
+            val gap = (sr * 0.04).toInt()
+            val n2 = (sr * 0.12).toInt()
+            val pcm = ByteArray((n1 + gap + n2) * 2)
+            writeSinePulse(pcm, 0, n1, sr, 880.0, 0.42)
+            writeSinePulse(pcm, n1 + gap, n2, sr, 1175.0, 0.48)
             return pcm
+        }
+
+        private fun writeSinePulse(
+            pcm: ByteArray,
+            startSample: Int,
+            sampleCount: Int,
+            sampleRate: Int,
+            freqHz: Double,
+            amplitude: Double
+        ) {
+            val ramp = minOf(220, sampleCount / 3).coerceAtLeast(1)
+            for (i in 0 until sampleCount) {
+                val env = when {
+                    i < ramp -> i.toDouble() / ramp
+                    i > sampleCount - ramp -> (sampleCount - i).coerceAtLeast(0).toDouble() / ramp
+                    else -> 1.0
+                }
+                val sample = (sin(2.0 * PI * freqHz * i / sampleRate) * amplitude * env * 32767.0)
+                    .toInt()
+                    .coerceIn(-32768, 32767)
+                val idx = (startSample + i) * 2
+                pcm[idx] = (sample and 0xFF).toByte()
+                pcm[idx + 1] = ((sample ushr 8) and 0xFF).toByte()
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 <resources>
     <string name="app_name">Eva HUD</string>
+    <string name="media_listener_label">Eva HUD Media Title</string>
 
     <!-- First-run API key setup -->
     <string name="setup_title">Eva Smart Glasses</string>
@@ -8,25 +9,28 @@
     <string name="setup_api_key_hint">AIza...</string>
     <string name="setup_continue">Start Eva</string>
 
-    <!-- Permissions -->
-    <string name="perm_title">Camera aur Mic ki anumati chahiye</string>
-    <string name="perm_body">Eva ko aapke samne dekhne ke liye Camera aur aapke sawal sunne ke liye Microphone chahiye.\n\nEva needs Camera access to see your surroundings and Microphone access to hear your questions.</string>
-    <string name="perm_grant_button">Allow Camera &amp; Mic</string>
+    <!-- One-time friendly permission rationale -->
+    <string name="perm_title">Eva ko Camera &amp; Mic chahiye</string>
+    <string name="perm_body">Eva sees through your Camera, listens for \"Eva\" via Microphone, and optionally checks local weather via Location. All optional permissions can be skipped anytime.</string>
+    <string name="perm_grant_button">Allow Permissions</string>
     <string name="perm_open_settings">Open App Settings</string>
+    <string name="perm_notif_access_button">Notification Access (Music Title, Optional)</string>
 
-    <!-- Settings Sheet -->
-    <string name="settings_title">Eva Settings</string>
+    <!-- Settings Sheet (swipe up) -->
+    <string name="settings_title">Eva Glasses Settings</string>
     <string name="settings_api_key_section">Gemini API Key</string>
     <string name="settings_save_key">Save Key</string>
     <string name="settings_clear_key">Clear</string>
     <string name="settings_language_section">Language</string>
     <string name="settings_scan_speed_section">Auto-Scan Speed</string>
     <string name="settings_voice_toggle">Eva Voice</string>
-    <string name="settings_wake_word_toggle">\"Hey Eva\" Wake Word (Beta)</string>
+    <string name="settings_wake_word_toggle">Always-On \"Eva\" Wake Word</string>
+    <string name="settings_boxes_toggle">Object Boxes Overlay</string>
+    <string name="settings_live_audio_toggle">Gemini Live Audio-to-Audio</string>
     <string name="settings_close">Done</string>
 
     <!-- Accessibility Content Descriptions -->
     <string name="cd_listening_indicator">Eva is listening to your voice</string>
-    <string name="cd_status_indicator">Eva scanning status</string>
+    <string name="cd_status_indicator">Eva status dot. Long press for hidden debug line</string>
     <string name="cd_safety_alert">Safety alert</string>
 </resources>
