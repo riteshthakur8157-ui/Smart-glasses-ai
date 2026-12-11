@@ -50,10 +50,12 @@ class EvaParserAndDiagnosticsTest {
 
         val first = parsed.objects[0]
         assertEquals("Water bottle", first.label)
-        assertEquals(0.15f, first.box.yMin, 0.001f)
-        assertEquals(0.25f, first.box.xMin, 0.001f)
-        assertEquals(0.75f, first.box.yMax, 0.001f)
-        assertEquals(0.55f, first.box.xMax, 0.001f)
+        assertNotNull(first.box)
+        val firstBox = first.box!!
+        assertEquals(0.15f, firstBox.yMin, 0.001f)
+        assertEquals(0.25f, firstBox.xMin, 0.001f)
+        assertEquals(0.75f, firstBox.yMax, 0.001f)
+        assertEquals(0.55f, firstBox.xMax, 0.001f)
     }
 
     @Test
@@ -74,12 +76,53 @@ class EvaParserAndDiagnosticsTest {
 
         val parsed = EvaResponseParser.parseResponse(wrapped)
         assertTrue(parsed.isRecoveredFallback)
+        assertEquals(2, parsed.objects.size)
+        assertEquals("Broken item", parsed.objects[0].label)
+        assertNull(parsed.objects[0].box)
+        assertEquals("Coffee Cup", parsed.objects[1].label)
+        assertNotNull(parsed.objects[1].box)
+        val coffeeBox = parsed.objects[1].box!!
+        assertEquals(0.2f, coffeeBox.yMin, 0.001f)
+        assertEquals(0.3f, coffeeBox.xMin, 0.001f)
+        assertEquals(0.6f, coffeeBox.yMax, 0.001f)
+        assertEquals(0.7f, coffeeBox.xMax, 0.001f)
+    }
+
+    @Test
+    fun `parses object descriptions OCR text translation and handles optional missing boxes`() {
+        val json = """
+            {
+              "speech": "यह एक दर्द निवारक गोली का पत्ता है।",
+              "caption": "Paracetamol medicine strip",
+              "explanation": "Paracetamol 500mg tablets used for pain and fever relief.",
+              "ocr_text": "PARACETAMOL IP 500mg EXP 12/28",
+              "ocr_translation": "पैरासिटामोल 500 मिलीग्राम, एक्सपायरी दिसम्बर 2028",
+              "objects": [
+                {
+                  "label": "Paracetamol Strip",
+                  "box_2d": null,
+                  "description": "Blister pack of pain relief tablets",
+                  "visible_text": "PARACETAMOL 500mg",
+                  "useful_info": "Batch 489, 10 tablets"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = EvaResponseParser.parseResponse(json)
+        assertEquals("यह एक दर्द निवारक गोली का पत्ता है।", parsed.speech)
+        assertEquals("Paracetamol medicine strip", parsed.caption)
+        assertEquals("PARACETAMOL IP 500mg EXP 12/28", parsed.ocrText)
+        assertEquals("पैरासिटामोल 500 मिलीग्राम, एक्सपायरी दिसम्बर 2028", parsed.ocrTranslation)
+        assertTrue(parsed.explanation.orEmpty().contains("500mg"))
+
         assertEquals(1, parsed.objects.size)
-        assertEquals("Coffee Cup", parsed.objects[0].label)
-        assertEquals(0.2f, parsed.objects[0].box.yMin, 0.001f)
-        assertEquals(0.3f, parsed.objects[0].box.xMin, 0.001f)
-        assertEquals(0.6f, parsed.objects[0].box.yMax, 0.001f)
-        assertEquals(0.7f, parsed.objects[0].box.xMax, 0.001f)
+        val obj = parsed.objects[0]
+        assertEquals("Paracetamol Strip", obj.label)
+        assertNull(obj.box) // Bounding box optional!
+        assertEquals("Blister pack of pain relief tablets", obj.description)
+        assertEquals("PARACETAMOL 500mg", obj.visibleText)
+        assertEquals("Batch 489, 10 tablets", obj.usefulInfo)
     }
 
     @Test(expected = EvaInvalidResponseException::class)

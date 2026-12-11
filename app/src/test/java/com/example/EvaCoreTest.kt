@@ -71,8 +71,8 @@ class EvaCoreTest {
         requireNotNull(frame2)
         requireNotNull(frame3)
 
-        assertEquals(576, frame1.width)
-        assertEquals(768, frame1.height)
+        assertEquals(768, frame1.width)
+        assertEquals(1024, frame1.height)
         assertTrue(frame1.jpegBytes.isNotEmpty())
         assertEquals(CameraFrameHolder.LUMA_GRID_SIZE * CameraFrameHolder.LUMA_GRID_SIZE, frame1.lumaFingerprint.size)
 
@@ -208,5 +208,41 @@ class EvaCoreTest {
         store.clearApiKey()
         assertFalse(store.hasSavedKey.value)
         assertNull(store.getApiKey())
+    }
+
+    @Test
+    fun `PhoneCameraBridge provides fresh frames and separates glasses hardware interfaces`() = kotlinx.coroutines.test.runTest {
+        val bridge = com.example.hardware.glasses.PhoneCameraBridge()
+        assertTrue(bridge.sourceName.contains("Phone Camera"))
+        assertNull(bridge.snapshotLatestFrame())
+
+        val bitmap = Bitmap.createBitmap(400, 300, Bitmap.Config.ARGB_8888)
+        bridge.frameHolder.updateFromBitmap(bitmap)
+        bitmap.recycle()
+
+        val freshFrame = bridge.awaitFreshFrame(maxAgeMs = 1000L, timeoutMs = 200L)
+        assertNotNull(freshFrame)
+        assertEquals(400, freshFrame?.width)
+        assertEquals(300, freshFrame?.height)
+
+        bridge.stop()
+        assertNull(bridge.snapshotLatestFrame())
+    }
+
+    @Test
+    fun `GeminiDeveloperApiClient extracts incremental SSE streaming chunks`() {
+        val client = GeminiDeveloperApiClient()
+        val sseChunk = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [{ "text": "ये एक किताब है" }]
+                }
+              }]
+            }
+        """.trimIndent()
+
+        val text = client.extractTextPart(sseChunk)
+        assertEquals("ये एक किताब है", text)
     }
 }

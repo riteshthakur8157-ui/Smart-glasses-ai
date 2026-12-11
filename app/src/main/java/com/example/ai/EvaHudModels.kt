@@ -58,29 +58,40 @@ data class NormalizedBoundingBox(
 data class DetectedObject(
     val id: String,
     val label: String,
-    val box: NormalizedBoundingBox
+    val box: NormalizedBoundingBox? = null,
+    val description: String? = null,
+    val visibleText: String? = null,
+    val translation: String? = null,
+    val usefulInfo: String? = null
 )
 
 data class EvaAiResponse(
     val speech: String,
     val caption: String,
-    val objects: List<DetectedObject>,
+    val objects: List<DetectedObject> = emptyList(),
     val safetyAlert: String? = null,
-    val isRecoveredFallback: Boolean = false
+    val isRecoveredFallback: Boolean = false,
+    val ocrText: String? = null,
+    val ocrTranslation: String? = null,
+    val explanation: String? = null
 )
 
 data class EvaVisionCallOutcome(
     val response: EvaAiResponse,
     val modelUsed: String,
     val latencyMs: Long,
-    val rawText: String
+    val rawText: String,
+    val firstTokenLatencyMs: Long = 0L
 )
 
 data class EvaDebugMetrics(
     val lastStatus: String = "READY",
     val modelUsed: String = EvaModels.PRIMARY_VISION_MODEL,
     val latencyMs: Long = 0L,
-    val objectCount: Int = 0
+    val firstTokenLatencyMs: Long = 0L,
+    val objectCount: Int = 0,
+    val hardwareSource: String = "Phone Cam (Dev)",
+    val isStreaming: Boolean = false
 )
 
 data class ListedGeminiModel(

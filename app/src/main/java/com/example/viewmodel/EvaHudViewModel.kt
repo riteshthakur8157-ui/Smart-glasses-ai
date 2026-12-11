@@ -35,6 +35,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+import android.content.Context
+import android.media.AudioManager
+import android.view.KeyEvent
+import com.example.hardware.glasses.GlassesAudioInputBridge
+import com.example.hardware.glasses.GlassesAudioOutputBridge
+import com.example.hardware.glasses.GlassesCameraBridge
+import com.example.hardware.glasses.PhoneAudioInputBridge
+import com.example.hardware.glasses.PhoneAudioOutputBridge
+import com.example.hardware.glasses.PhoneCameraBridge
+
 data class EvaHudUiState(
     val hasApiKey: Boolean = false,
     val maskedApiKey: String? = null,
@@ -50,8 +60,12 @@ data class EvaHudUiState(
     val isSpeaking: Boolean = false,
     val partialTranscript: String = "",
     val caption: String = "",
+    val explanation: String? = null,
+    val ocrText: String? = null,
+    val ocrTranslation: String? = null,
     val safetyAlert: String? = null,
     val detectedObjects: List<DetectedObject> = emptyList(),
+    val highlightedObjectId: String? = null,
     val frameWidth: Int = 0,
     val frameHeight: Int = 0,
     val debugMetrics: EvaDebugMetrics = EvaDebugMetrics(),
@@ -68,7 +82,8 @@ data class EvaHudUiState(
  */
 class EvaHudViewModel(application: Application) : AndroidViewModel(application) {
 
-    val frameHolder = CameraFrameHolder()
+    val cameraBridge: GlassesCameraBridge = PhoneCameraBridge()
+    val frameHolder: CameraFrameHolder get() = cameraBridge.frameHolder
 
     private val apiKeyStore = SecureApiKeyStore(application)
     private val localRepository = EvaLocalRepository(application)
@@ -79,6 +94,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         context = application,
         synthesizeGeminiPcm = { sentence -> aiRepository.synthesizeSpeechPcm(sentence) }
     )
+    val audioOutputBridge: GlassesAudioOutputBridge = PhoneAudioOutputBridge(ttsManager)
 
     private val speechManager = SpeechWakeWordManager(
         context = application,
@@ -86,6 +102,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         onVoiceQueryCaptured = { query -> handleVoiceQuestion(query) },
         onVoiceError = { message -> handleVoiceInputError(message) }
     )
+    val audioInputBridge: GlassesAudioInputBridge = PhoneAudioInputBridge(speechManager)
 
     private val _uiState = MutableStateFlow(
         EvaHudUiState(
@@ -113,6 +130,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     private var lastAnnouncedErrorKey: String? = null
     private var consecutiveErrorCount: Int = 0
     private var nextAllowedScanAtMs: Long = 0L
+    private var lastStationaryScanAtMs: Long = 0L
 
     init {
         networkMonitor.start()
@@ -410,15 +428,28 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                         val objList = if (outcome.response.objects.isEmpty()) {
                             "none"
                         } else {
-                            outcome.response.objects.joinToString(", ") { it.label }
+                            outcome.response.objects.joinToString(", ") { obj ->
+                                if (!obj.description.isNullOrBlank()) "${obj.label} (${obj.description})" else obj.label
+                            }
                         }
                         val fullReport = buildString {
-                            append("STATUS: OK 200\n")
+                            append("STATUS: OK 200 (Streaming)\n")
+                            append("HARDWARE: ").append(cameraBridge.sourceName).append("\n")
                             append("MODEL: ").append(outcome.modelUsed).append("\n")
-                            append("LATENCY: ").append(outcome.latencyMs).append(" ms\n")
+                            append("LATENCY: ").append(outcome.latencyMs).append(" ms (first token: ")
+                                .append(outcome.firstTokenLatencyMs).append(" ms)\n")
                             append("FRAME: ").append(frame.width).append("x").append(frame.height)
                                 .append(" (").append(frame.jpegBytes.size / 1024).append(" KB)\n")
                             append("OBJECTS (").append(outcome.response.objects.size).append("): ").append(objList).append("\n")
+                            outcome.response.ocrText?.let { ocr ->
+                                append("OCR TEXT: \"").append(ocr).append("\"\n")
+                            }
+                            outcome.response.ocrTranslation?.let { trans ->
+                                append("TRANSLATION: \"").append(trans).append("\"\n")
+                            }
+                            outcome.response.explanation?.let { exp ->
+                                append("EXPLANATION: ").append(exp).append("\n")
+                            }
                             append("CAPTION: ").append(outcome.response.caption).append("\n")
                             append("SPEECH: ").append(outcome.response.speech)
                         }
@@ -493,6 +524,95 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         recomputeStatus()
     }
 
+    private fun handleLocalVoiceCommand(command: String): Boolean {
+        val clean = command.trim().lowercase()
+        val state = _uiState.value
+        val lang = state.settings.language
+
+        // 1. REPEAT: "repeat", "fir se bolo", "fir se batao", "dohrao", "say again", "kya bola", "repeat that"
+        if (clean.matches(Regex("(?iu)^(?:repeat|fir se bolo|fir se batao|dohrao|say again|kya bola|repeat that|again)$"))) {
+            val lastSpeech = lastSpokenRaw
+            if (!lastSpeech.isNullOrBlank()) {
+                val repText = if (lang == EvaLanguage.ENGLISH) "Repeating" else "दोहरा रही हूँ"
+                _uiState.update { it.copy(caption = "$repText: ${lastSpeech.take(36)}") }
+                audioOutputBridge.speak(lastSpeech, lang)
+            } else {
+                val nothingMsg = if (lang == EvaLanguage.ENGLISH) "Nothing to repeat yet" else "Abhi tak kuch nahi bola"
+                _uiState.update { it.copy(caption = nothingMsg) }
+                audioOutputBridge.speak(nothingMsg, lang)
+            }
+            return true
+        }
+
+        // 2. STOP / SILENCE: "stop", "chup", "ruk jao", "shant", "quiet", "cancel", "chup raho", "shut up"
+        if (clean.matches(Regex("(?iu)^(?:stop|chup|ruk jao|shant|quiet|cancel|chup raho|shut up)$"))) {
+            activeAiJob?.cancel()
+            activeAiJob = null
+            audioOutputBridge.stop()
+            audioInputBridge.cancelListening()
+            val stopMsg = if (lang == EvaLanguage.ENGLISH) "Stopped" else "शांत"
+            _uiState.update { it.copy(caption = stopMsg, status = EvaScanStatus.SCANNING) }
+            return true
+        }
+
+        // 3. PAUSE AUTO-SCAN: "pause", "pause scan", "auto scan pause", "roko", "rok do"
+        if (clean.matches(Regex("(?iu)^(?:pause|pause scan|auto scan pause|roko|rok do)$"))) {
+            activeAiJob?.cancel()
+            activeAiJob = null
+            audioOutputBridge.stop()
+            val pauseMsg = when (lang) {
+                EvaLanguage.ENGLISH -> "Auto-scan paused"
+                EvaLanguage.HINDI -> "ऑटो-स्कैन रुका हुआ है"
+                EvaLanguage.HINGLISH -> "Auto-scan paused"
+            }
+            _uiState.update {
+                it.copy(
+                    isAutoScanPaused = true,
+                    isBatterySaverPaused = false,
+                    caption = pauseMsg,
+                    status = EvaScanStatus.PAUSED
+                )
+            }
+            audioOutputBridge.speak(pauseMsg, lang)
+            return true
+        }
+
+        // 4. RESUME AUTO-SCAN: "resume", "start scan", "resume scan", "chalu karo", "shuru karo", "continue", "chalu"
+        if (clean.matches(Regex("(?iu)^(?:resume|start scan|resume scan|chalu karo|shuru karo|continue|chalu)$"))) {
+            lastSceneActivityAtMs = SystemClock.elapsedRealtime()
+            lastAnalyzedLuma = null
+            nextAllowedScanAtMs = 0L
+            val resumeMsg = when (lang) {
+                EvaLanguage.ENGLISH -> "Auto-scan resumed"
+                EvaLanguage.HINDI -> "ऑटो-स्कैन शुरू"
+                EvaLanguage.HINGLISH -> "Auto-scan chalu"
+            }
+            _uiState.update {
+                it.copy(
+                    isAutoScanPaused = false,
+                    isBatterySaverPaused = false,
+                    caption = resumeMsg,
+                    status = EvaScanStatus.SCANNING
+                )
+            }
+            audioOutputBridge.speak(resumeMsg, lang)
+            return true
+        }
+
+        // 5. MEDIA PLAY / PAUSE
+        if (clean.matches(Regex("(?iu)^(?:media play|media pause|play music|pause music|gana bajao|gana roko|music play|music pause|play|pause)$"))) {
+            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+            am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+            val mediaMsg = if (lang == EvaLanguage.ENGLISH) "Media playback toggled" else "Media toggle kiya"
+            _uiState.update { it.copy(caption = mediaMsg) }
+            audioOutputBridge.speak(mediaMsg, lang)
+            return true
+        }
+
+        return false
+    }
+
     private fun handleVoiceQuestion(question: String) {
         val trimmed = question.trim()
         if (trimmed.isEmpty()) return
@@ -500,8 +620,13 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (!state.hasApiKey) return
 
+        // Check local smart-glasses voice commands first
+        if (handleLocalVoiceCommand(trimmed)) {
+            return
+        }
+
         activeAiJob?.cancel()
-        ttsManager.stop()
+        audioOutputBridge.stop()
         lastSceneActivityAtMs = SystemClock.elapsedRealtime()
         _uiState.update {
             it.copy(
@@ -511,18 +636,26 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        val capturedFrame = frameHolder.snapshotLatestFrame()
         val historySnapshot = conversationHistory.toList()
         val language = state.settings.language
 
         activeAiJob = viewModelScope.launch {
             val startedAt = SystemClock.elapsedRealtime()
             try {
+                // Ensure fresh camera frame is used for Point-and-Explain
+                val capturedFrame = cameraBridge.awaitFreshFrame(maxAgeMs = 500L, timeoutMs = 350L)
                 val result = aiRepository.askVoiceQuestion(
                     question = trimmed,
                     jpegBytes = capturedFrame?.jpegBytes,
                     language = language,
-                    history = historySnapshot
+                    history = historySnapshot,
+                    onChunk = { chunk ->
+                        _uiState.update { st ->
+                            if (st.status == EvaScanStatus.THINKING) {
+                                st.copy(caption = chunk.accumulatedText.take(48))
+                            } else st
+                        }
+                    }
                 )
                 result.fold(
                     onSuccess = { outcome ->
@@ -587,15 +720,17 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
 
         val frame = frameHolder.snapshotLatestFrame() ?: return
         val sceneDiff = CameraFrameHolder.computeSceneDifference(lastAnalyzedLuma, frame.lumaFingerprint)
+        val isStationary = lastAnalyzedLuma != null && sceneDiff < CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD
 
         if (state.isBatterySaverPaused) {
             if (sceneDiff >= CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD * 1.4f) {
                 lastSceneActivityAtMs = now
+                lastStationaryScanAtMs = now
                 _uiState.update { it.copy(isBatterySaverPaused = false) }
             } else {
                 return
             }
-        } else if (lastAnalyzedLuma != null && sceneDiff < CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD) {
+        } else if (isStationary) {
             if ((now - lastSceneActivityAtMs) >= BATTERY_SAVER_IDLE_MS) {
                 val msg = when (state.settings.language) {
                     EvaLanguage.ENGLISH -> "Battery saver paused — move or tap"
@@ -610,16 +745,25 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 EvaLogger.info("SCAN", "battery_saver_paused")
+                return
             }
-            return
+            // Scheduled maintenance scan for stationary scene: refresh every STATIONARY_SCAN_INTERVAL_MS
+            val timeSinceLastScan = now - lastStationaryScanAtMs
+            if (timeSinceLastScan < STATIONARY_SCAN_INTERVAL_MS) {
+                // Keep stationary objects rendered; don't make duplicate API calls
+                return
+            }
         }
 
-        lastSceneActivityAtMs = now
+        if (!isStationary) {
+            lastSceneActivityAtMs = now
+        }
+        lastStationaryScanAtMs = now
 
         _uiState.update {
             it.copy(
                 status = EvaScanStatus.THINKING,
-                debugMetrics = it.debugMetrics.copy(lastStatus = "SCANNING")
+                debugMetrics = it.debugMetrics.copy(lastStatus = "SCANNING", isStreaming = true)
             )
         }
         val language = state.settings.language
@@ -631,7 +775,14 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     jpegBytes = frame.jpegBytes,
                     language = language,
                     lastSpokenSentence = lastSpokenRaw,
-                    isManualTest = false
+                    isManualTest = false,
+                    onChunk = { chunk ->
+                        _uiState.update { st ->
+                            if (st.status == EvaScanStatus.THINKING) {
+                                st.copy(caption = chunk.accumulatedText.take(48))
+                            } else st
+                        }
+                    }
                 )
                 result.fold(
                     onSuccess = { outcome ->
@@ -696,11 +847,16 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
 
         val now = SystemClock.elapsedRealtime()
         _uiState.update { state ->
-            // Keep boxes visible for >= 2 seconds until the next scan with objects or expiry updates them
+            val isSceneStationary = lastAnalyzedLuma != null &&
+                frameHolder.snapshotLatestFrame()?.let {
+                    CameraFrameHolder.computeSceneDifference(lastAnalyzedLuma, it.lumaFingerprint) < CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD
+                } ?: true
+
+            // Keep boxes visible if stationary or within retention window
             val keepPreviousBoxes = response.objects.isEmpty() &&
                 !isVoiceAnswer &&
                 state.detectedObjects.isNotEmpty() &&
-                (now - lastObjectsUpdatedAtMs) < MIN_BOX_RETENTION_MS
+                (isSceneStationary || (now - lastObjectsUpdatedAtMs) < MIN_BOX_RETENTION_MS)
 
             val nextObjects = if (keepPreviousBoxes) state.detectedObjects else response.objects
             if (response.objects.isNotEmpty()) {
@@ -712,13 +868,19 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 frameWidth = if (keepPreviousBoxes && state.frameWidth > 0) state.frameWidth else frameWidth,
                 frameHeight = if (keepPreviousBoxes && state.frameHeight > 0) state.frameHeight else frameHeight,
                 caption = response.caption.ifBlank { state.caption },
+                explanation = response.explanation ?: state.explanation,
+                ocrText = response.ocrText ?: (if (isSceneStationary) state.ocrText else null),
+                ocrTranslation = response.ocrTranslation ?: (if (isSceneStationary) state.ocrTranslation else null),
                 safetyAlert = safety,
                 apiKeyError = null,
                 debugMetrics = EvaDebugMetrics(
                     lastStatus = "OK 200",
                     modelUsed = outcome.modelUsed,
                     latencyMs = outcome.latencyMs,
-                    objectCount = response.objects.size
+                    firstTokenLatencyMs = outcome.firstTokenLatencyMs,
+                    objectCount = nextObjects.size,
+                    hardwareSource = cameraBridge.sourceName,
+                    isStreaming = true
                 )
             )
         }
@@ -803,16 +965,17 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         autoScanLoopJob?.cancel()
         activeAiJob?.cancel()
         networkMonitor.stop()
-        speechManager.destroy()
-        ttsManager.shutdown()
-        frameHolder.clear()
+        audioInputBridge.destroy()
+        audioOutputBridge.shutdown()
+        cameraBridge.stop()
     }
 
     companion object {
         const val BATTERY_SAVER_IDLE_MS = 60_000L
-        const val MIN_BOX_RETENTION_MS = 2_000L
-        private const val BASE_ERROR_BACKOFF_MS = 4_000L
-        private const val MAX_ERROR_BACKOFF_MS = 24_000L
+        const val STATIONARY_SCAN_INTERVAL_MS = 9_000L
+        const val MIN_BOX_RETENTION_MS = 4_000L
+        private const val BASE_ERROR_BACKOFF_MS = 3_000L
+        private const val MAX_ERROR_BACKOFF_MS = 16_000L
 
         internal fun normalizeSpeechForDedup(text: String): String =
             text.trim().lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").replace(Regex("\\s+"), " ")

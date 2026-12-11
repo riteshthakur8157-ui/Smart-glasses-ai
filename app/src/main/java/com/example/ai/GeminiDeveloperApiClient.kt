@@ -1,5 +1,6 @@
 package com.example.ai
 
+import android.os.SystemClock
 import android.util.Base64
 import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.Dispatchers
@@ -97,6 +98,101 @@ class GeminiDeveloperApiClient(
             modelLabel = modelName
         )
         extractTextCandidate(responseBody)
+    }
+
+    suspend fun streamGenerateVisionJson(
+        apiKey: String,
+        modelName: String,
+        systemPrompt: String,
+        userPrompt: String,
+        jpegBytes: ByteArray? = null,
+        history: List<ConversationTurn> = emptyList(),
+        temperature: Double = 0.3,
+        onChunk: ((StreamingVisionChunk) -> Unit)? = null
+    ): StreamingVisionOutcome = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) throw EvaMissingApiKeyException()
+
+        val payload = buildVisionRequestPayload(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            jpegBytes = jpegBytes,
+            history = history,
+            temperature = temperature
+        )
+
+        val endpoint = "$baseUrl/models/$modelName:streamGenerateContent?alt=sse"
+        val startMs = SystemClock.elapsedRealtime()
+        var firstTokenMs = 0L
+        val accumulated = StringBuilder()
+
+        val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            setRequestProperty("x-goog-api-key", cleanKey)
+            setRequestProperty("Accept", "text/event-stream")
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            doOutput = true
+        }
+
+        try {
+            connection.outputStream.use { os ->
+                os.write(payload.toString().toByteArray(Charsets.UTF_8))
+            }
+
+            val statusCode = connection.responseCode
+            if (statusCode !in 200..299) {
+                val errorBody = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val apiMessage = parseApiErrorMessage(errorBody)
+                when (statusCode) {
+                    401, 403 -> throw EvaApiKeyRejectedException(statusCode, apiMessage)
+                    400 -> throw EvaModelUnavailableException(400, modelName, apiMessage)
+                    404 -> throw EvaModelUnavailableException(404, modelName, apiMessage)
+                    429 -> throw EvaRateLimitException("Quota khatam (429): $apiMessage")
+                    else -> throw EvaHttpException(statusCode, apiMessage)
+                }
+            }
+
+            connection.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                for (line in lines) {
+                    val trimmed = line.trim()
+                    if (!trimmed.startsWith("data:")) continue
+                    val jsonStr = trimmed.removePrefix("data:").trim()
+                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+
+                    val text = runCatching { extractTextPart(jsonStr) }.getOrNull()
+                    if (!text.isNullOrEmpty()) {
+                        val isFirst = firstTokenMs == 0L
+                        if (isFirst) {
+                            firstTokenMs = SystemClock.elapsedRealtime() - startMs
+                        }
+                        accumulated.append(text)
+                        onChunk?.invoke(
+                            StreamingVisionChunk(
+                                incrementalText = text,
+                                accumulatedText = accumulated.toString(),
+                                isFirstToken = isFirst
+                            )
+                        )
+                    }
+                }
+            }
+
+            val totalMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+            val finalString = accumulated.toString().trim()
+            if (finalString.isEmpty()) {
+                throw EvaInvalidResponseException("Streaming response was empty")
+            }
+
+            StreamingVisionOutcome(
+                fullRawText = finalString,
+                firstTokenLatencyMs = if (firstTokenMs > 0L) firstTokenMs else totalMs,
+                totalLatencyMs = totalMs
+            )
+        } finally {
+            connection.disconnect()
+        }
     }
 
     suspend fun generateVisionJson(
@@ -379,9 +475,35 @@ class GeminiDeveloperApiClient(
         throw EvaInvalidResponseException("Gemini TTS response contained no inline PCM audio.")
     }
 
+    internal fun extractTextPart(jsonStr: String): String {
+        val root = JSONObject(jsonStr)
+        val candidates = root.optJSONArray("candidates") ?: return ""
+        val first = candidates.optJSONObject(0) ?: return ""
+        val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            val t = part.optString("text", "")
+            if (t.isNotEmpty()) sb.append(t)
+        }
+        return sb.toString()
+    }
+
     private fun parseApiErrorMessage(body: String): String {
         return runCatching {
             JSONObject(body).optJSONObject("error")?.optString("message")
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: body.take(160).ifBlank { "Unknown error" }
     }
 }
+
+data class StreamingVisionChunk(
+    val incrementalText: String,
+    val accumulatedText: String,
+    val isFirstToken: Boolean
+)
+
+data class StreamingVisionOutcome(
+    val fullRawText: String,
+    val firstTokenLatencyMs: Long,
+    val totalLatencyMs: Long
+)

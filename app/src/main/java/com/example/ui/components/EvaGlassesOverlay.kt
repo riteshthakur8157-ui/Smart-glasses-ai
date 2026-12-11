@@ -286,6 +286,51 @@ fun EvaGlassesHudScreen(
                 )
             }
 
+            // Visible OCR text & translation chip
+            AnimatedVisibility(
+                visible = !uiState.ocrText.isNullOrBlank(),
+                enter = fadeIn(tween(160)),
+                exit = fadeOut(tween(200)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 86.dp, start = 18.dp, end = 18.dp)
+            ) {
+                val ocr = uiState.ocrText.orEmpty()
+                val trans = uiState.ocrTranslation
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(GlassesBacking)
+                        .border(1.dp, EvaNeonGreen, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .testTag("ocr_context_pill")
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "OCR: \"$ocr\"",
+                            color = EvaNeonGreen,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!trans.isNullOrBlank()) {
+                            Text(
+                                text = "→ $trans",
+                                color = EvaTextPrimary,
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
             // Bottom high-contrast caption line (partial transcript never blocks auto-scan captions)
             val displayCaption = when {
                 uiState.isListening && uiState.partialTranscript.isNotBlank() -> uiState.partialTranscript
@@ -370,7 +415,8 @@ private fun TopDebugTelemetryLine(
             metrics.lastStatus == "TIMEOUT" -> EvaSafetyRed
         else -> EvaTextSecondary
     }
-    val summary = "${metrics.lastStatus} • ${metrics.modelUsed} • ${metrics.latencyMs}ms • ${metrics.objectCount} obj"
+    val firstTokenStr = if (metrics.firstTokenLatencyMs > 0L) " (${metrics.firstTokenLatencyMs}ms)" else ""
+    val summary = "${metrics.lastStatus} • ${metrics.modelUsed} • ${metrics.latencyMs}ms$firstTokenStr • ${metrics.objectCount} obj • ${metrics.hardwareSource}"
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
@@ -452,10 +498,14 @@ private fun BoundingBoxesOverlay(
         val viewWidthPx = with(density) { maxWidth.toPx() }
         val viewHeightPx = with(density) { maxHeight.toPx() }
 
-        objects.forEach { detected ->
+        val boxed = objects.filter { it.box != null }
+        val unboxed = objects.filter { it.box == null }
+
+        boxed.forEach { detected ->
+            val box = detected.box ?: return@forEach
             key(detected.id) {
                 val mapped = CameraFrameHolder.mapBoxToFillCenterPreview(
-                    box = detected.box,
+                    box = box,
                     frameWidth = frameWidth,
                     frameHeight = frameHeight,
                     viewWidth = viewWidthPx,
@@ -463,6 +513,7 @@ private fun BoundingBoxesOverlay(
                 )
                 AnimatedObjectBox(
                     label = detected.label,
+                    description = detected.description,
                     targetLeft = mapped.left,
                     targetTop = mapped.top,
                     targetRight = mapped.right,
@@ -471,12 +522,46 @@ private fun BoundingBoxesOverlay(
                 )
             }
         }
+
+        if (unboxed.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(top = 42.dp, start = 14.dp, end = 14.dp)
+            ) {
+                unboxed.take(3).forEach { unboxedObj ->
+                    val text = if (!unboxedObj.description.isNullOrBlank()) {
+                        "${unboxedObj.label}: ${unboxedObj.description}"
+                    } else {
+                        unboxedObj.label
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(GlassesLabelBacking)
+                            .border(1.dp, EvaNeonGreen, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = text,
+                            color = EvaNeonGreen,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
 private fun AnimatedObjectBox(
     label: String,
+    description: String?,
     targetLeft: Float,
     targetTop: Float,
     targetRight: Float,
@@ -505,14 +590,16 @@ private fun AnimatedObjectBox(
     }
 
     val density = LocalDensity.current
-    val labelHeightPx = with(density) { 28.dp.toPx() }
+    val labelHeightPx = with(density) { 32.dp.toPx() }
     val labelTopPx = (top - labelHeightPx - with(density) { 4.dp.toPx() }).coerceAtLeast(
         with(density) { 44.dp.toPx() }
     )
     val labelLeftPx = left.coerceIn(
         with(density) { 8.dp.toPx() },
-        (maxViewWidth - with(density) { 140.dp.toPx() }).coerceAtLeast(8f)
+        (maxViewWidth - with(density) { 180.dp.toPx() }).coerceAtLeast(8f)
     )
+
+    val labelText = if (!description.isNullOrBlank()) "$label • $description" else label
 
     Box(
         modifier = Modifier
@@ -523,10 +610,10 @@ private fun AnimatedObjectBox(
             .padding(horizontal = 8.dp, vertical = 3.dp)
     ) {
         Text(
-            text = label,
+            text = labelText,
             color = EvaNeonGreen,
             style = MaterialTheme.typography.labelLarge.copy(
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
             ),
             maxLines = 1,

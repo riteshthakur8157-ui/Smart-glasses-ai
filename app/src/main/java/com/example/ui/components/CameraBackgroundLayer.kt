@@ -69,13 +69,16 @@ fun CameraBackgroundLayer(
                     val cameraProvider = providerFuture.get()
                     boundProvider = cameraProvider
 
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
+                    val preview = Preview.Builder()
+                        .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
+                        .build().also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
 
                     val imageAnalysis = ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                        .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
                         .build()
                         .also { analysis ->
                             analysis.setAnalyzer(analysisExecutor) { imageProxy ->

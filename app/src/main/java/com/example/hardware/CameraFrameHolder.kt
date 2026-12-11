@@ -63,7 +63,7 @@ data class MappedBoxRect(
  * 4. Immediately recycles every intermediate Bitmap
  */
 class CameraFrameHolder(
-    private val minCaptureIntervalMs: Long = 450L
+    private val minCaptureIntervalMs: Long = 350L
 ) {
     private val lock = Any()
     private var latestFrame: CapturedCameraFrame? = null
@@ -117,6 +117,27 @@ class CameraFrameHolder(
 
     fun snapshotLatestFrame(): CapturedCameraFrame? = synchronized(lock) { latestFrame }
 
+    /**
+     * Ensures user questions and manual scans evaluate the latest valid camera frame
+     * rather than an old or stale frame.
+     */
+    suspend fun awaitFreshFrame(maxAgeMs: Long = 500L, timeoutMs: Long = 400L): CapturedCameraFrame? {
+        val current = snapshotLatestFrame()
+        val now = SystemClock.elapsedRealtime()
+        if (current != null && (now - current.timestampMs) <= maxAgeMs) {
+            return current
+        }
+        val startTime = SystemClock.elapsedRealtime()
+        while (SystemClock.elapsedRealtime() - startTime < timeoutMs) {
+            kotlinx.coroutines.delay(40L)
+            val candidate = snapshotLatestFrame()
+            if (candidate != null && (SystemClock.elapsedRealtime() - candidate.timestampMs) <= maxAgeMs) {
+                return candidate
+            }
+        }
+        return snapshotLatestFrame()
+    }
+
     fun clear() {
         synchronized(lock) {
             latestFrame = null
@@ -125,13 +146,15 @@ class CameraFrameHolder(
     }
 
     companion object {
-        const val MAX_FRAME_EDGE_PX = 768
-        const val JPEG_QUALITY = 70
+        const val MAX_FRAME_EDGE_PX = 1024
+        const val OCR_FRAME_EDGE_PX = 1280
+        const val JPEG_QUALITY = 82
+        const val OCR_JPEG_QUALITY = 88
         const val LUMA_GRID_SIZE = 32
         const val SCENE_CHANGE_MAD_THRESHOLD = 11.5f
 
         /**
-         * Encodes an arbitrary Bitmap into an upright, max-768px JPEG ByteArray + 32x32 luma grid.
+         * Encodes an arbitrary Bitmap into an upright, high-clarity JPEG ByteArray + 32x32 luma grid.
          * Never recycles [source]; recycles every intermediate Bitmap it creates.
          */
         fun encodeBitmapToFrame(

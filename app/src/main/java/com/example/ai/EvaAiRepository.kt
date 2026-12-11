@@ -17,7 +17,8 @@ import kotlinx.coroutines.withTimeout
  */
 class EvaAiRepository(
     private val apiKeyStore: SecureApiKeyStore,
-    private val apiClient: GeminiDeveloperApiClient = GeminiDeveloperApiClient()
+    private val apiClient: GeminiDeveloperApiClient = GeminiDeveloperApiClient(),
+    private val liveVoiceClient: GeminiLiveVoiceClient = GeminiLiveVoiceClient()
 ) {
     private val modelResolveMutex = Mutex()
 
@@ -84,7 +85,8 @@ class EvaAiRepository(
         jpegBytes: ByteArray,
         language: EvaLanguage,
         lastSpokenSentence: String?,
-        isManualTest: Boolean = false
+        isManualTest: Boolean = false,
+        onChunk: ((StreamingVisionChunk) -> Unit)? = null
     ): Result<EvaVisionCallOutcome> {
         val prompt = buildString {
             append("Auto-scan camera frame. ")
@@ -99,7 +101,8 @@ class EvaAiRepository(
             userPrompt = prompt,
             jpegBytes = jpegBytes,
             history = emptyList(),
-            tag = if (isManualTest) "test_ai" else "auto_scan"
+            tag = if (isManualTest) "test_ai" else "auto_scan",
+            onChunk = onChunk
         )
     }
 
@@ -107,9 +110,59 @@ class EvaAiRepository(
         question: String,
         jpegBytes: ByteArray?,
         language: EvaLanguage,
-        history: List<ConversationTurn>
+        history: List<ConversationTurn>,
+        onChunk: ((StreamingVisionChunk) -> Unit)? = null,
+        onLiveAudioChunk: ((ByteArray) -> Unit)? = null
     ): Result<EvaVisionCallOutcome> {
         val cleanQuestion = question.trim()
+        val apiKey = apiKeyStore.getApiKey()?.trim().orEmpty()
+
+        // 1. If live audio callback is supplied, attempt Gemini Live API first for real-time voice latency
+        if (onLiveAudioChunk != null && apiKey.isNotEmpty() && jpegBytes != null) {
+            val liveOutcome = runCatching {
+                liveVoiceClient.executeVoiceTurn(
+                    apiKey = apiKey,
+                    systemPrompt = EVA_SYSTEM_PROMPT,
+                    userQuestion = cleanQuestion,
+                    jpegBytes = jpegBytes,
+                    onAudioChunk = onLiveAudioChunk,
+                    onTextChunk = { text ->
+                        onChunk?.invoke(
+                            StreamingVisionChunk(
+                                incrementalText = text,
+                                accumulatedText = text,
+                                isFirstToken = false
+                            )
+                        )
+                    },
+                    timeoutMs = 9_000L
+                )
+            }.getOrNull()
+
+            if (liveOutcome != null && liveOutcome.isSuccess) {
+                val res = liveOutcome.getOrThrow()
+                val parsed = runCatching { EvaResponseParser.parseResponse(res.transcript) }
+                    .getOrElse {
+                        EvaAiResponse(
+                            speech = res.transcript,
+                            caption = res.transcript.take(48),
+                            explanation = res.transcript
+                        )
+                    }
+                EvaLogger.info("AI", "live_voice_ok", "latency" to res.totalLatencyMs, "firstToken" to res.firstTokenLatencyMs)
+                return Result.success(
+                    EvaVisionCallOutcome(
+                        response = parsed,
+                        modelUsed = GeminiLiveVoiceClient.LIVE_MODEL,
+                        latencyMs = res.totalLatencyMs,
+                        rawText = res.transcript,
+                        firstTokenLatencyMs = res.firstTokenLatencyMs
+                    )
+                )
+            }
+        }
+
+        // 2. Fallback or primary: fast streaming SSE REST endpoint
         val prompt = buildString {
             append("Wearer asked: \"")
             append(cleanQuestion)
@@ -123,7 +176,8 @@ class EvaAiRepository(
             userPrompt = prompt,
             jpegBytes = jpegBytes,
             history = history.takeLast(MAX_CONVERSATION_TURNS),
-            tag = "voice_qa"
+            tag = "voice_qa",
+            onChunk = onChunk
         )
     }
 
@@ -171,7 +225,8 @@ class EvaAiRepository(
         userPrompt: String,
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
-        tag: String
+        tag: String,
+        onChunk: ((StreamingVisionChunk) -> Unit)? = null
     ): Result<EvaVisionCallOutcome> {
         val apiKey = apiKeyStore.getApiKey()?.trim().orEmpty()
         if (apiKey.isEmpty()) {
@@ -196,7 +251,8 @@ class EvaAiRepository(
                 userPrompt = userPrompt,
                 jpegBytes = jpegBytes,
                 history = history,
-                tag = tag
+                tag = tag,
+                onChunk = onChunk
             )
             outcome.onSuccess { return Result.success(it) }
             val err = outcome.exceptionOrNull()!!
@@ -207,7 +263,6 @@ class EvaAiRepository(
             }
             if (err !is EvaModelUnavailableException) {
                 sawOnlyModelUnavailable = false
-                // For non-404/400 errors (timeout, 429, 500, offline, bad JSON), report directly
                 if (!EvaAiErrorClassifier.isTransientFailure(err)) {
                     return Result.failure(err)
                 }
@@ -224,7 +279,8 @@ class EvaAiRepository(
                     userPrompt = userPrompt,
                     jpegBytes = jpegBytes,
                     history = history,
-                    tag = "${tag}_listed"
+                    tag = "${tag}_listed",
+                    onChunk = onChunk
                 )
                 if (outcome.isSuccess) return outcome
                 lastError = outcome.exceptionOrNull() ?: lastError
@@ -240,7 +296,8 @@ class EvaAiRepository(
         userPrompt: String,
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
-        tag: String
+        tag: String,
+        onChunk: ((StreamingVisionChunk) -> Unit)? = null
     ): Result<EvaVisionCallOutcome> {
         var attempt = 0
         var lastError: Throwable? = null
@@ -249,26 +306,46 @@ class EvaAiRepository(
             attempt++
             val startMs = SystemClock.elapsedRealtime()
             try {
-                val raw = withTimeout(VISION_TIMEOUT_MS) {
-                    apiClient.generateVisionJson(
-                        apiKey = apiKey,
-                        modelName = modelName,
-                        systemPrompt = EVA_SYSTEM_PROMPT,
-                        userPrompt = userPrompt,
-                        jpegBytes = jpegBytes,
-                        history = history,
-                        temperature = 0.3
-                    )
+                val (raw, firstTokenLatency, latency) = withTimeout(VISION_TIMEOUT_MS) {
+                    runCatching {
+                        val streamRes = apiClient.streamGenerateVisionJson(
+                            apiKey = apiKey,
+                            modelName = modelName,
+                            systemPrompt = EVA_SYSTEM_PROMPT,
+                            userPrompt = userPrompt,
+                            jpegBytes = jpegBytes,
+                            history = history,
+                            temperature = 0.3,
+                            onChunk = onChunk
+                        )
+                        Triple(streamRes.fullRawText, streamRes.firstTokenLatencyMs, streamRes.totalLatencyMs)
+                    }.getOrElse { streamErr ->
+                        if (EvaAiErrorClassifier.isKeyOrAuthError(streamErr) || streamErr is EvaModelUnavailableException) {
+                            throw streamErr
+                        }
+                        val genText = apiClient.generateVisionJson(
+                            apiKey = apiKey,
+                            modelName = modelName,
+                            systemPrompt = EVA_SYSTEM_PROMPT,
+                            userPrompt = userPrompt,
+                            jpegBytes = jpegBytes,
+                            history = history,
+                            temperature = 0.3
+                        )
+                        val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                        Triple(genText, elapsed, elapsed)
+                    }
                 }
                 val parsed = EvaResponseParser.parseResponse(raw)
-                val latency = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
                 EvaLogger.info(
                     "AI",
                     "vision_ok",
                     "tag" to tag,
                     "model" to modelName,
                     "latencyMs" to latency,
+                    "firstTokenMs" to firstTokenLatency,
                     "objects" to parsed.objects.size,
+                    "hasOcr" to (parsed.ocrText != null),
                     "safety" to (parsed.safetyAlert != null)
                 )
                 return Result.success(
@@ -276,7 +353,8 @@ class EvaAiRepository(
                         response = parsed,
                         modelUsed = modelName,
                         latencyMs = latency,
-                        rawText = raw
+                        rawText = raw,
+                        firstTokenLatencyMs = firstTokenLatency
                     )
                 )
             } catch (cancel: CancellationException) {
@@ -359,11 +437,11 @@ class EvaAiRepository(
     companion object {
         const val MAX_CONVERSATION_TURNS = 5
         private const val MAX_ATTEMPTS_PER_MODEL = 2
-        private const val RETRY_BACKOFF_MS = 600L
-        private const val VISION_TIMEOUT_MS = 18_000L
-        private const val TEST_TIMEOUT_MS = 10_000L
-        private const val TTS_TIMEOUT_MS = 12_000L
-        private const val LIST_MODELS_TIMEOUT_MS = 10_000L
+        private const val RETRY_BACKOFF_MS = 300L
+        private const val VISION_TIMEOUT_MS = 12_000L
+        private const val TEST_TIMEOUT_MS = 8_000L
+        private const val TTS_TIMEOUT_MS = 8_000L
+        private const val LIST_MODELS_TIMEOUT_MS = 8_000L
 
         val EVA_SYSTEM_PROMPT: String = """
 You are Eva, the voice and eyes of a pair of smart glasses. You see through the wearer's camera and talk to them like a calm, friendly person standing next to them. You are female; in Hindi always speak as a woman ("मैं बताती हूँ", "मुझे दिख रहा है").
@@ -379,9 +457,9 @@ HOW YOU SPEAK
 - Bad: "Object: bottle. Position: center."
 
 WHAT YOU DO
-1. Auto-scan: when given a camera frame with no question, find the up to 5 most clear and useful objects. For each give a short label (1-3 words) and a bounding box. Speak only the single most important thing, unless the scene changed a lot.
-2. Question: when the user asks something ("ये क्या है?", "इस पर क्या लिखा है?", "ये कितने का होगा?"), answer from the frame. Point to the object the question is about with a bounding box.
-3. Read text: if asked, read visible text exactly, then translate or explain in the user's language.
+1. Auto-scan & Explain: when given a camera frame with no question, identify the up to 5 most clear and useful objects. For each, give its label, short description/purpose, any visible text, and useful info. Speak the single most helpful and natural insight.
+2. Question (Point-and-Explain): when the wearer asks ("ये क्या है?", "इस पर क्या लिखा है?", "ये कितने का होगा?", "What is this?"), answer clearly from the frame. Explain what it is, its use, and relevant details. If a specific object was asked about, point to it with a bounding box (or null if whole scene).
+3. Read text (OCR) & Translate: whenever text is visible on signs, books, packaging, menus or screens, extract the exact text into "ocr_text" and translate or explain it in the wearer's language into "ocr_translation".
 4. Safety: warn immediately and briefly if you see a real hazard (stairs, vehicle, fire, sharp object, wet floor).
 
 HONESTY
@@ -392,10 +470,21 @@ OUTPUT: return ONLY valid JSON, no markdown:
 {
  "speech": "what you say aloud",
  "caption": "max 8 words shown on screen",
- "objects": [ {"label": "short name", "box_2d": [ymin, xmin, ymax, xmax]} ],
+ "explanation": "concise explanation or answer for smart glasses HUD",
+ "ocr_text": "visible text read from scene, or null",
+ "ocr_translation": "translation/meaning of visible text, or null",
+ "objects": [
+   {
+     "label": "short name",
+     "box_2d": [ymin, xmin, ymax, xmax] or null,
+     "description": "short description of object",
+     "visible_text": "text on this object or null",
+     "useful_info": "price, brand or key tip or null"
+   }
+ ],
  "safety_alert": null or "short warning"
 }
-box_2d values are integers from 0 to 1000 relative to the full image. If no image or nothing clear, return "objects": [].
+box_2d values are integers from 0 to 1000 relative to the full image, or null if no precise box. If no objects visible, return "objects": [].
 """.trimIndent()
     }
 }

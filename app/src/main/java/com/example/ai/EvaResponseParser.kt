@@ -83,6 +83,20 @@ object EvaResponseParser {
             json.optString("safety_alert", "").trim()
                 .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
         }
+        val rawOcrText = json.optString("ocr_text", "")
+            .ifBlank { json.optString("visible_text", "") }
+            .ifBlank { json.optString("text_detected", "") }
+            .trim()
+            .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val rawOcrTranslation = json.optString("ocr_translation", "")
+            .ifBlank { json.optString("translation", "") }
+            .trim()
+            .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val rawExplanation = json.optString("explanation", "")
+            .ifBlank { json.optString("details", "") }
+            .ifBlank { json.optString("answer", "") }
+            .trim()
+            .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
 
         val objectsArray = json.optJSONArray("objects")
             ?: json.optJSONArray("detections")
@@ -97,12 +111,14 @@ object EvaResponseParser {
                 rawCaption.isNotBlank() && !rawCaption.equals("null", ignoreCase = true) -> rawCaption
                 rawSafety != null -> rawSafety
                 speech.isNotBlank() -> speech
+                rawExplanation != null -> rawExplanation
+                rawOcrText != null -> "Text: $rawOcrText"
                 objects.isNotEmpty() -> objects.joinToString(", ") { it.label }
                 else -> ""
             }
         )
 
-        if (speech.isBlank() && caption.isBlank() && objects.isEmpty() && rawSafety == null) {
+        if (speech.isBlank() && caption.isBlank() && objects.isEmpty() && rawSafety == null && rawOcrText == null && rawExplanation == null) {
             EvaLogger.error("AI", "json_parse_failed", "reason" to "no_fields", "raw" to rawPayload.take(400))
             throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = rawPayload)
         }
@@ -112,7 +128,10 @@ object EvaResponseParser {
             caption = caption,
             objects = objects,
             safetyAlert = rawSafety?.let(::sanitizeSpeech)?.takeIf { it.isNotBlank() },
-            isRecoveredFallback = recovered
+            isRecoveredFallback = recovered,
+            ocrText = rawOcrText,
+            ocrTranslation = rawOcrTranslation,
+            explanation = rawExplanation
         )
     }
 
@@ -133,28 +152,68 @@ object EvaResponseParser {
                     .replace(Regex("[\\r\\n\\t]+"), " ")
                     .replace(Regex("[`*_#\\[\\]{}]"), "")
                     .trim()
-                    .take(28)
+                    .take(36)
                 if (rawLabel.isEmpty()) return@runCatching null
 
+                val rawDesc = item.optString("description", "")
+                    .ifBlank { item.optString("desc", "") }
+                    .ifBlank { item.optString("purpose", "") }
+                    .trim()
+                    .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+                val rawVisText = item.optString("visible_text", "")
+                    .ifBlank { item.optString("text", "") }
+                    .ifBlank { item.optString("ocr", "") }
+                    .trim()
+                    .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+                val rawTrans = item.optString("translation", "")
+                    .trim()
+                    .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+                val rawInfo = item.optString("useful_info", "")
+                    .ifBlank { item.optString("info", "") }
+                    .ifBlank { item.optString("details", "") }
+                    .trim()
+                    .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+                // Bounding boxes are OPTIONAL!
                 val boxArray = item.optJSONArray("box_2d")
                     ?: item.optJSONArray("bounding_box")
                     ?: item.optJSONArray("box")
-                    ?: return@runCatching null
-                if (boxArray.length() != 4) return@runCatching null
 
-                val nums = ArrayList<Number>(4)
-                for (j in 0 until 4) {
-                    val value = parseNumericCoord(boxArray, j) ?: return@runCatching null
-                    nums.add(value)
+                val box: NormalizedBoundingBox? = if (boxArray != null && boxArray.length() == 4) {
+                    val nums = ArrayList<Number>(4)
+                    var valid = true
+                    for (j in 0 until 4) {
+                        val value = parseNumericCoord(boxArray, j)
+                        if (value == null) {
+                            valid = false
+                            break
+                        }
+                        nums.add(value)
+                    }
+                    if (valid) NormalizedBoundingBox.fromBox2d(nums) else null
+                } else {
+                    null
                 }
 
-                val box = NormalizedBoundingBox.fromBox2d(nums) ?: return@runCatching null
-                val stableId = "${rawLabel.lowercase()}_${(box.centerX * 10).toInt()}_${(box.centerY * 10).toInt()}"
+                val centerTag = if (box != null) {
+                    "${(box.centerX * 10).toInt()}_${(box.centerY * 10).toInt()}"
+                } else {
+                    "nobox_$i"
+                }
+                val stableId = "${rawLabel.lowercase()}_$centerTag"
                 val uniqueId = if (seenKeys.add(stableId)) stableId else "${stableId}_$i"
+
                 DetectedObject(
                     id = uniqueId,
                     label = rawLabel,
-                    box = box
+                    box = box,
+                    description = rawDesc,
+                    visibleText = rawVisText,
+                    translation = rawTrans,
+                    usefulInfo = rawInfo
                 )
             }.getOrNull()
 
