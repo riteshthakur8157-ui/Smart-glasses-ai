@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import android.util.Log
 import android.view.ViewGroup
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
@@ -27,23 +26,30 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.diagnostics.EvaLogger
 import com.example.hardware.CameraFrameHolder
 import com.example.ui.theme.HudNeonGreen
 import com.example.ui.theme.HudVoidBlack
 
-private const val TAG = "CameraBgLayer"
+enum class CameraSensorState {
+    ACTIVE,
+    PERMISSION_REQUIRED,
+    UNAVAILABLE
+}
 
 @Composable
 fun CameraBackgroundLayer(
     hasCameraPermission: Boolean,
     cameraFrameHolder: CameraFrameHolder,
+    onCameraSensorStateChanged: (CameraSensorState) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var cameraAvailable by remember { mutableStateOf(true) }
+    var cameraAvailable by remember(hasCameraPermission) { mutableStateOf(true) }
 
     Box(
         modifier = modifier
@@ -62,14 +68,27 @@ fun CameraBackgroundLayer(
                 }
             }
 
-            DisposableEffect(lifecycleOwner, previewView) {
-                cameraFrameHolder.attachProvider { previewView.bitmap }
+            DisposableEffect(lifecycleOwner, previewView, hasCameraPermission) {
+                var disposed = false
+                var boundProvider: ProcessCameraProvider? = null
+                cameraFrameHolder.attachProvider {
+                    if (previewView.isAttachedToWindow && previewView.width > 0 && previewView.height > 0) {
+                        previewView.bitmap
+                    } else {
+                        null
+                    }
+                }
 
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
                 val executor = ContextCompat.getMainExecutor(context)
                 cameraProviderFuture.addListener({
+                    if (disposed) return@addListener
+                    val currentState = lifecycleOwner.lifecycle.currentState
+                    if (currentState == Lifecycle.State.DESTROYED) return@addListener
+
                     try {
                         val cameraProvider = cameraProviderFuture.get()
+                        boundProvider = cameraProvider
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
@@ -81,24 +100,34 @@ fun CameraBackgroundLayer(
                             else -> null
                         }
                         if (selector == null) {
+                            EvaLogger.warn("CAM", "no_camera_hardware_detected")
                             cameraAvailable = false
+                            cameraFrameHolder.attachProvider(null)
+                            onCameraSensorStateChanged(CameraSensorState.UNAVAILABLE)
                             return@addListener
                         }
                         cameraProvider.unbindAll()
                         cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
+                        EvaLogger.info("CAM", "camerax_bound")
+                        onCameraSensorStateChanged(CameraSensorState.ACTIVE)
                     } catch (e: Exception) {
-                        Log.e(TAG, "CameraX binding failed", e)
+                        EvaLogger.error("CAM", "camerax_bind_failed", throwable = e)
                         cameraAvailable = false
+                        cameraFrameHolder.attachProvider(null)
+                        onCameraSensorStateChanged(CameraSensorState.UNAVAILABLE)
                     }
                 }, executor)
 
                 onDispose {
+                    disposed = true
                     cameraFrameHolder.attachProvider(null)
                     runCatching {
-                        if (cameraProviderFuture.isDone) {
-                            cameraProviderFuture.get().unbindAll()
-                        }
+                        boundProvider?.unbindAll()
+                            ?: if (cameraProviderFuture.isDone) cameraProviderFuture.get().unbindAll() else Unit
+                    }.onFailure { err ->
+                        EvaLogger.warn("CAM", "camerax_unbind_warning", throwable = err)
                     }
+                    EvaLogger.info("CAM", "camerax_released")
                 }
             }
 
@@ -107,6 +136,15 @@ fun CameraBackgroundLayer(
                 modifier = Modifier.fillMaxSize()
             )
         } else {
+            DisposableEffect(hasCameraPermission, cameraAvailable) {
+                cameraFrameHolder.attachProvider(null)
+                onCameraSensorStateChanged(
+                    if (!hasCameraPermission) CameraSensorState.PERMISSION_REQUIRED
+                    else CameraSensorState.UNAVAILABLE
+                )
+                onDispose { }
+            }
+
             Image(
                 painter = painterResource(id = R.drawable.img_ar_lens_backdrop_1796968453808),
                 contentDescription = stringResource(R.string.cd_fallback_optics),
@@ -127,22 +165,17 @@ fun CameraBackgroundLayer(
                     )
                 )
             )
-            // Subtle optical waveguide corner horizon hairlines
             val tickLen = size.minDimension * 0.045f
             val inset = 22f
             val tickColor = HudNeonGreen.copy(alpha = 0.28f)
             val stroke = 2.2f
 
-            // Top-left
             drawLine(tickColor, Offset(inset, inset), Offset(inset + tickLen, inset), stroke)
             drawLine(tickColor, Offset(inset, inset), Offset(inset, inset + tickLen), stroke)
-            // Top-right
             drawLine(tickColor, Offset(size.width - inset, inset), Offset(size.width - inset - tickLen, inset), stroke)
             drawLine(tickColor, Offset(size.width - inset, inset), Offset(size.width - inset, inset + tickLen), stroke)
-            // Bottom-left
             drawLine(tickColor, Offset(inset, size.height - inset), Offset(inset + tickLen, size.height - inset), stroke)
             drawLine(tickColor, Offset(inset, size.height - inset), Offset(inset, size.height - inset - tickLen), stroke)
-            // Bottom-right
             drawLine(tickColor, Offset(size.width - inset, size.height - inset), Offset(size.width - inset - tickLen, size.height - inset), stroke)
             drawLine(tickColor, Offset(size.width - inset, size.height - inset), Offset(size.width - inset, size.height - inset - tickLen), stroke)
         }

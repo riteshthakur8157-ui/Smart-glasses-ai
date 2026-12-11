@@ -18,6 +18,8 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,28 +27,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.ai.NormalizedBoundingBox
+import com.example.hardware.PermissionGrantStatus
 import com.example.ui.theme.HudNeonDim
 import com.example.ui.theme.HudNeonGreen
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VisionModeOverlay(
-    hasCameraPermission: Boolean,
+    cameraPermissionStatus: PermissionGrantStatus,
+    cameraSensorState: CameraSensorState,
     hasBoundingBox: Boolean,
     autoScanEnabled: Boolean,
     onRequestCameraPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onScanScene: () -> Unit,
     onToggleAutoScan: () -> Unit,
     onQuickPrompt: (String) -> Unit,
     onClearHud: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val hasCameraPermission = cameraPermissionStatus == PermissionGrantStatus.GRANTED
+
     Box(modifier = modifier.fillMaxSize()) {
-        // Subtle optical center reticle when no active target lock box is displayed
         if (!hasBoundingBox) {
             Canvas(
                 modifier = Modifier
@@ -78,30 +84,67 @@ fun VisionModeOverlay(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (!hasCameraPermission) {
-                HudGlassPanel(highlighted = true) {
+                val permanentlyDenied = cameraPermissionStatus == PermissionGrantStatus.PERMANENTLY_DENIED
+                HudGlassPanel(
+                    highlighted = true,
+                    modifier = Modifier.testTag("camera_permission_card")
+                ) {
                     Text(
-                        text = "OPTICAL SENSOR STANDBY",
+                        text = if (permanentlyDenied) "CAMERA BLOCKED IN SETTINGS" else "OPTICAL SENSOR STANDBY",
                         style = MaterialTheme.typography.titleSmall,
                         color = HudNeonGreen
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Grant rear camera access for live AR object identification and visual translation.",
+                        text = if (permanentlyDenied) {
+                            "Camera access is permanently denied. Enable Camera in Android App Settings to activate live AR vision."
+                        } else {
+                            "Grant rear camera access for live AR object identification and visual translation."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = HudNeonDim
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     HudActionChip(
-                        label = stringResource(R.string.action_grant_optics),
-                        icon = Icons.Filled.CameraAlt,
+                        label = if (permanentlyDenied) "OPEN SETTINGS" else stringResource(R.string.action_grant_optics),
+                        icon = if (permanentlyDenied) Icons.Filled.Settings else Icons.Filled.CameraAlt,
                         selected = true,
-                        onClick = onRequestCameraPermission,
+                        onClick = {
+                            if (permanentlyDenied) onOpenAppSettings() else onRequestCameraPermission()
+                        },
                         testTagName = "grant_camera_button"
+                    )
+                }
+            } else if (cameraSensorState == CameraSensorState.UNAVAILABLE) {
+                HudGlassPanel(
+                    highlighted = true,
+                    modifier = Modifier.testTag("camera_unavailable_card")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        androidx.compose.material3.Icon(
+                            imageVector = Icons.Filled.VideocamOff,
+                            contentDescription = null,
+                            tint = HudNeonGreen,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "CAMERA HARDWARE UNAVAILABLE",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = HudNeonGreen
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Running in optical simulation backdrop. Voice, translation, notes, teleprompter, and tasks remain operational.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HudNeonDim
                     )
                 }
             }
 
-            // Primary Vision Controls
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -131,7 +174,6 @@ fun VisionModeOverlay(
                 }
             }
 
-            // Quick bilingual voice/tap vision prompts
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)

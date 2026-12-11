@@ -198,6 +198,8 @@ fun HudTopTelemetryBar(
     recordingSeconds: Int,
     ttsEnabled: Boolean,
     wakePulseActive: Boolean,
+    isOnline: Boolean,
+    hasMicPermission: Boolean,
     onToggleTts: () -> Unit,
     onToggleWakeListening: () -> Unit,
     modifier: Modifier = Modifier
@@ -278,6 +280,24 @@ fun HudTopTelemetryBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            if (!isOnline) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(HudGlassElevated)
+                        .border(1.dp, HudNeonDim, RoundedCornerShape(10.dp))
+                        .testTag("offline_status_badge")
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "OFFLINE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = HudNeonBright
+                    )
+                }
+            }
+
             if (isRecording) {
                 val mins = recordingSeconds / 60
                 val secs = recordingSeconds % 60
@@ -305,15 +325,18 @@ fun HudTopTelemetryBar(
             }
 
             val wakeLabel = when {
+                !hasMicPermission -> "MIC DENIED"
                 wakePulseActive -> stringResource(R.string.hud_wake_listening)
                 speechState == SpeechListeningState.DIRECT_COMMAND ||
                     speechState == SpeechListeningState.WAKE_ARMED -> stringResource(R.string.hud_wake_listening)
                 speechState == SpeechListeningState.STANDBY_WAKE -> stringResource(R.string.hud_wake_standby)
                 else -> stringResource(R.string.hud_wake_muted)
             }
-            val activeMic = speechState == SpeechListeningState.STANDBY_WAKE ||
-                speechState == SpeechListeningState.WAKE_ARMED ||
-                speechState == SpeechListeningState.DIRECT_COMMAND
+            val activeMic = hasMicPermission && (
+                speechState == SpeechListeningState.STANDBY_WAKE ||
+                    speechState == SpeechListeningState.WAKE_ARMED ||
+                    speechState == SpeechListeningState.DIRECT_COMMAND
+                )
 
             Row(
                 modifier = Modifier

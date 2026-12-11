@@ -1,5 +1,9 @@
 package com.example.ai
 
+import java.util.concurrent.atomic.AtomicLong
+
+private val responseIdGenerator = AtomicLong(1L)
+
 enum class HudMode(val apiName: String, val displayLabel: String) {
     VISION("vision", "VISION"),
     CONVERSATE("conversate", "CONVERSATE"),
@@ -56,6 +60,10 @@ data class NormalizedBoundingBox(
             val rawYMax = coords[2].toFloat()
             val rawXMax = coords[3].toFloat()
 
+            if (rawYMin.isNaN() || rawXMin.isNaN() || rawYMax.isNaN() || rawXMax.isNaN()) {
+                return null
+            }
+
             val maxVal = maxOf(rawYMin, rawXMin, rawYMax, rawXMax)
             val scale = when {
                 maxVal > 100f -> 1000f
@@ -85,6 +93,7 @@ data class NormalizedBoundingBox(
 }
 
 data class EvaHudResponse(
+    val responseId: Long = responseIdGenerator.getAndIncrement(),
     val mode: String,
     val boundingBox: NormalizedBoundingBox?,
     val objectLabel: String?,
@@ -92,6 +101,7 @@ data class EvaHudResponse(
     val hudLines: List<String>,
     val deviceAction: DeviceAction,
     val spokenReply: String,
+    val isRecoveredFallback: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -99,5 +109,8 @@ sealed interface AiCallState {
     data object Idle : AiCallState
     data class Loading(val statusLabel: String) : AiCallState
     data class Success(val response: EvaHudResponse) : AiCallState
-    data class Error(val message: String) : AiCallState
+    data class Error(val message: String, val isOffline: Boolean = false) : AiCallState
 }
+
+class EvaInvalidResponseException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class EvaOfflineException(message: String = "Internet unavailable. Offline tools remain active.") : Exception(message)

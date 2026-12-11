@@ -1,30 +1,47 @@
 package com.example.ai
 
 import android.graphics.Bitmap
-import android.util.Log
+import com.example.diagnostics.EvaLogger
+import com.example.hardware.CameraFrameHolder
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.APINotConfiguredException
+import com.google.firebase.ai.type.ContentBlockedException
+import com.google.firebase.ai.type.InvalidAPIKeyException
+import com.google.firebase.ai.type.InvalidLocationException
+import com.google.firebase.ai.type.InvalidStateException
+import com.google.firebase.ai.type.PermissionMissingException
+import com.google.firebase.ai.type.PromptBlockedException
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseStoppedException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.SerializationException
 import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ServiceDisabledException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.UnknownException
+import com.google.firebase.ai.type.UnsupportedUserLocationException
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
-private const val TAG = "EvaAiRepository"
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val TOTAL_BUDGET_MS = 58_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -38,7 +55,112 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "rate limit",
     "too many requests",
     "deadline exceeded",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "broken pipe",
+    "eof",
 )
+
+internal object EvaAiErrorClassifier {
+
+    fun collectCauseChain(throwable: Throwable): List<Throwable> {
+        val chain = ArrayList<Throwable>(6)
+        var current: Throwable? = throwable
+        while (current != null && chain.none { it === current } && chain.size < 10) {
+            chain.add(current)
+            current = current.cause
+        }
+        return chain
+    }
+
+    fun isTransientAiFailure(throwable: Throwable): Boolean {
+        val chain = collectCauseChain(throwable)
+
+        for (node in chain) {
+            if (
+                node is InvalidAPIKeyException ||
+                node is APINotConfiguredException ||
+                node is ServiceDisabledException ||
+                node is UnsupportedUserLocationException ||
+                node is InvalidLocationException ||
+                node is PromptBlockedException ||
+                node is ContentBlockedException ||
+                node is SerializationException ||
+                node is InvalidStateException ||
+                node is PermissionMissingException
+            ) {
+                return false
+            }
+            if (node is ServerException) {
+                val message = node.message.orEmpty().lowercase()
+                if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                    return false
+                }
+            }
+        }
+
+        for (node in chain) {
+            if (
+                node is TimeoutCancellationException ||
+                node is RequestTimeoutException ||
+                node is QuotaExceededException ||
+                node is IOException ||
+                node is ClosedReceiveChannelException
+            ) {
+                return true
+            }
+            if (node is ServerException) {
+                val message = node.message.orEmpty().lowercase()
+                if (TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                    TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+                ) {
+                    return true
+                }
+            }
+            if (node is UnknownException) {
+                val msg = node.message.orEmpty().lowercase()
+                if (TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in msg }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fun formatUserErrorMessage(throwable: Throwable): String {
+        val chain = collectCauseChain(throwable)
+        val root = chain.lastOrNull() ?: throwable
+
+        return when {
+            chain.any { it is TimeoutCancellationException || it is RequestTimeoutException || it is SocketTimeoutException } ->
+                "Eva AI request timed out. Tap Retry to query again."
+            chain.any { it is UnknownHostException } ->
+                "Unable to reach Eva AI servers. Check internet connectivity and tap Retry."
+            chain.any { it is IOException || it is ClosedReceiveChannelException } ->
+                "Network stream interrupted (${root::class.java.simpleName}). Tap Retry."
+            chain.any { it is QuotaExceededException } ->
+                "Eva AI rate limit reached temporarily. Wait a moment and tap Retry."
+            chain.any { it is PromptBlockedException || it is ContentBlockedException } ->
+                "Request was blocked by safety filters. Rephrase and try again."
+            chain.any { it is APINotConfiguredException || it is ServiceDisabledException } ->
+                root.message?.let(EvaLogger::redact)?.takeIf { it.isNotBlank() }
+                    ?: "Firebase AI Logic service is not configured for this project."
+            throwable is UnknownException -> {
+                val rootType = root::class.java.simpleName.ifBlank { "Error" }
+                val rootMsg = root.message?.let(EvaLogger::redact).orEmpty()
+                if (root !== throwable && rootMsg.isNotBlank()) {
+                    "Eva AI error ($rootType): $rootMsg"
+                } else {
+                    "Eva AI encountered an unexpected error ($rootType). Tap Retry."
+                }
+            }
+            else ->
+                throwable.localizedMessage?.let(EvaLogger::redact)?.takeIf { it.isNotBlank() }
+                    ?: "Eva AI request failed."
+        }
+    }
+}
 
 private const val EVA_SYSTEM_PROMPT = """
 You are Eva, an AI AR HUD assistant for monochrome neon-green smart glasses (Even G2 style). You listen for the wake word "Hey Eva."
@@ -54,7 +176,18 @@ Rules:
 6. Keep spoken_reply natural, brief, and warm (1-2 short sentences).
 """
 
-class EvaAiRepository {
+interface EvaAiClient {
+    suspend fun queryEvaHud(
+        userPrompt: String,
+        activeMode: HudMode,
+        cameraFrame: Bitmap? = null,
+        extraContext: String = ""
+    ): EvaHudResponse
+
+    suspend fun generateTelepromptScript(topic: String): Pair<String, String>
+}
+
+class EvaAiRepository : EvaAiClient {
 
     private val evaHudSchema: Schema = Schema.obj(
         properties = mapOf(
@@ -164,54 +297,86 @@ class EvaAiRepository {
         createTelepromptModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL)
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
-        }
-        return false
-    }
-
     private suspend fun <T> runWithFallback(
+        operationName: String,
         primary: GenerativeModel,
         fallback: GenerativeModel,
         block: suspend (GenerativeModel) -> T
     ): T {
+        val startMs = System.currentTimeMillis()
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            val result = withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            EvaLogger.info(
+                "AI",
+                "primary_success",
+                "op" to operationName,
+                "model" to PRIMARY_MODEL,
+                "elapsedMs" to (System.currentTimeMillis() - startMs)
+            )
+            return result
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            EvaLogger.warn("AI", "primary_timeout", "op" to operationName, "timeoutMs" to PRIMARY_TIMEOUT_MS)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ResponseStoppedException) {
+            currentCoroutineContext().ensureActive()
+            EvaLogger.warn("AI", "primary_stopped_early", "op" to operationName, throwable = e)
+        } catch (e: Exception) {
+            if (!EvaAiErrorClassifier.isTransientAiFailure(e)) {
+                EvaLogger.error("AI", "primary_non_transient_error", "op" to operationName, throwable = e)
+                throw e
+            }
+            EvaLogger.warn("AI", "primary_transient_failover", "op" to operationName, throwable = e)
+            delay(350L)
+        }
+
+        val fallbackStartMs = System.currentTimeMillis()
+        return try {
+            val fallbackResult = withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+            EvaLogger.info(
+                "AI",
+                "fallback_success",
+                "op" to operationName,
+                "model" to FALLBACK_MODEL,
+                "elapsedMs" to (System.currentTimeMillis() - fallbackStartMs)
+            )
+            fallbackResult
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+            val remainingBudgetMs = TOTAL_BUDGET_MS - (System.currentTimeMillis() - startMs)
+            if (EvaAiErrorClassifier.isTransientAiFailure(e) &&
+                e !is TimeoutCancellationException &&
+                remainingBudgetMs >= 5_000L
+            ) {
+                EvaLogger.warn("AI", "fallback_retry_once", "op" to operationName, throwable = e)
+                delay(500L)
+                withTimeout(minOf(15_000L, remainingBudgetMs)) { block(fallback) }
+            } else {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient failure; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
-    /**
-     * Core multimodal Eva query: accepts optional live camera frame + user voice/text prompt + current HUD mode context.
-     */
-    suspend fun queryEvaHud(
+    override suspend fun queryEvaHud(
         userPrompt: String,
         activeMode: HudMode,
-        cameraFrame: Bitmap? = null,
-        extraContext: String = ""
+        cameraFrame: Bitmap?,
+        extraContext: String
     ): EvaHudResponse {
+        val safeFrame = cameraFrame
+            ?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+            ?.let { frame ->
+                if (frame.config == Bitmap.Config.ARGB_8888 && maxOf(frame.width, frame.height) <= 960) {
+                    frame
+                } else {
+                    CameraFrameHolder.toCompressibleSoftwareFrame(frame)
+                }
+            }
         val promptContent = content {
-            if (cameraFrame != null) {
-                image(cameraFrame)
+            if (safeFrame != null) {
+                image(safeFrame)
             }
             text(
                 buildString {
@@ -224,7 +389,11 @@ class EvaAiRepository {
             )
         }
 
-        val jsonText = runWithFallback(primaryHudModel, fallbackHudModel) { model ->
+        val jsonText = runWithFallback(
+            operationName = "hud_${activeMode.apiName}",
+            primary = primaryHudModel,
+            fallback = fallbackHudModel
+        ) { model ->
             val buffer = StringBuilder()
             model.generateContentStream(promptContent).collect { chunk ->
                 val delta = chunk.text
@@ -235,15 +404,16 @@ class EvaAiRepository {
             buffer.toString()
         }
 
-        if (jsonText.isBlank()) {
-            error("Eva AI returned an empty response.")
-        }
-        return parseEvaHudJson(jsonText)
+        return EvaResponseParser.parseHudResponse(jsonText, fallbackMode = activeMode)
     }
 
-    suspend fun generateTelepromptScript(topic: String): Pair<String, String> {
+    override suspend fun generateTelepromptScript(topic: String): Pair<String, String> {
         val prompt = "Write a clear 45-second spoken teleprompter script about: $topic"
-        val jsonText = runWithFallback(primaryTelepromptModel, fallbackTelepromptModel) { model ->
+        val jsonText = runWithFallback(
+            operationName = "teleprompt_generate",
+            primary = primaryTelepromptModel,
+            fallback = fallbackTelepromptModel
+        ) { model ->
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
                 val delta = chunk.text
@@ -253,67 +423,6 @@ class EvaAiRepository {
             }
             buffer.toString()
         }
-        if (jsonText.isBlank()) {
-            error("Could not generate script.")
-        }
-        val json = JSONObject(jsonText)
-        val title = json.optString("title", "AI Script").trim().ifBlank { "AI Script" }
-        val body = json.optString("body", "").trim()
-        if (body.isBlank()) {
-            error("Generated script body was empty.")
-        }
-        return title to body
-    }
-
-    private fun parseEvaHudJson(jsonText: String): EvaHudResponse {
-        val root = JSONObject(jsonText)
-        val mode = root.optString("mode", "vision")
-        val objectLabel = if (root.isNull("object_label")) {
-            null
-        } else {
-            root.optString("object_label").takeIf { it.isNotBlank() && !it.equals("null", true) }
-        }
-
-        val bbox = if (root.isNull("bounding_box")) {
-            null
-        } else {
-            val arr = root.optJSONArray("bounding_box")
-            if (arr != null && arr.length() == 4) {
-                val values = (0 until 4).map { idx -> arr.optDouble(idx, Double.NaN) }
-                if (values.all { !it.isNaN() }) {
-                    NormalizedBoundingBox.fromRawCoordinates(values)
-                } else {
-                    null
-                }
-            } else {
-                null
-            }
-        }
-
-        val hudTitle = root.optString("hud_title", "EVA HUD").trim().ifBlank { "EVA HUD" }
-        val linesArr = root.optJSONArray("hud_lines")
-        val hudLines = buildList {
-            if (linesArr != null) {
-                for (i in 0 until linesArr.length()) {
-                    val line = linesArr.optString(i).trim()
-                    if (line.isNotEmpty()) add(line)
-                }
-            }
-        }
-
-        val actionObj = root.optJSONObject("device_action")
-        val actionType = DeviceActionType.fromWire(actionObj?.optString("type"))
-        val actionPayload = actionObj?.optString("payload", "").orEmpty().trim()
-        val spokenReply = root.optString("spoken_reply", "").trim()
-
-        return EvaHudResponse(
-            mode = mode,
-            boundingBox = bbox,
-            objectLabel = objectLabel,
-            hudTitle = hudTitle,
-            hudLines = hudLines,
-            deviceAction = DeviceAction(type = actionType, payload = actionPayload),
-            spokenReply = spokenReply
-        )
+        return EvaResponseParser.parseTelepromptScript(jsonText)
     }
 }

@@ -25,9 +25,12 @@ import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,6 +54,7 @@ import com.example.R
 import com.example.data.AudioRecordingEntity
 import com.example.data.HudTaskEntity
 import com.example.data.WeatherSnapshot
+import com.example.hardware.PermissionGrantStatus
 import com.example.ui.theme.HudGlassChipBg
 import com.example.ui.theme.HudNeonBright
 import com.example.ui.theme.HudNeonDim
@@ -63,12 +67,18 @@ fun QuickHubModeOverlay(
     weather: WeatherSnapshot?,
     isWeatherLoading: Boolean,
     weatherError: String?,
+    weatherNeedsLocationPermission: Boolean,
+    locationPermissionStatus: PermissionGrantStatus,
+    micPermissionStatus: PermissionGrantStatus,
     tasks: List<HudTaskEntity>,
     recordings: List<AudioRecordingEntity>,
     isRecording: Boolean,
     recordingSeconds: Int,
     recordingAmplitude: Float,
     playingPath: String?,
+    onRequestLocationPermission: () -> Unit,
+    onRequestMicPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onRefreshWeather: (String?) -> Unit,
     onNavigate: (String) -> Unit,
     onAddTask: (String) -> Unit,
@@ -91,7 +101,7 @@ fun QuickHubModeOverlay(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. Live Weather Telemetry Card (Open-Meteo)
+        // 1. Live Weather Telemetry Card (Open-Meteo + Explicit Location Check)
         HudGlassPanel {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -109,7 +119,7 @@ fun QuickHubModeOverlay(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "WEATHER // ${weather?.locationLabel ?: "LIVE"}",
+                        text = "WEATHER // ${weather?.locationLabel ?: "LOCATION REQUIRED"}",
                         style = MaterialTheme.typography.labelLarge,
                         color = HudNeonGreen
                     )
@@ -165,7 +175,23 @@ fun QuickHubModeOverlay(
                 Text(
                     text = weatherError,
                     style = MaterialTheme.typography.bodySmall,
-                    color = HudNeonDim
+                    color = HudNeonDim,
+                    modifier = Modifier.testTag("weather_error_message")
+                )
+            }
+
+            if (weatherNeedsLocationPermission && locationPermissionStatus != PermissionGrantStatus.GRANTED) {
+                val permDenied = locationPermissionStatus == PermissionGrantStatus.PERMANENTLY_DENIED
+                Spacer(modifier = Modifier.height(6.dp))
+                HudActionChip(
+                    label = if (permDenied) "OPEN SETTINGS FOR LOCATION" else "GRANT LOCATION ACCESS",
+                    icon = if (permDenied) Icons.Filled.Settings else Icons.Filled.LocationOn,
+                    selected = true,
+                    onClick = {
+                        if (permDenied) onOpenAppSettings() else onRequestLocationPermission()
+                    },
+                    testTagName = "grant_location_button",
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
 
@@ -193,12 +219,15 @@ fun QuickHubModeOverlay(
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodySmall.copy(color = HudNeonGreen),
                         cursorBrush = SolidColor(HudNeonGreen),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("weather_city_input")
                     )
                 }
                 HudActionChip(
                     label = "CHECK",
-                    onClick = { onRefreshWeather(weatherCityInput.takeIf { it.isNotBlank() }) }
+                    onClick = { onRefreshWeather(weatherCityInput.takeIf { it.isNotBlank() }) },
+                    testTagName = "weather_check_city_button"
                 )
             }
         }
@@ -277,15 +306,37 @@ fun QuickHubModeOverlay(
                             style = MaterialTheme.typography.labelSmall,
                             color = HudNeonBright
                         )
+                    } else if (micPermissionStatus != PermissionGrantStatus.GRANTED) {
+                        Text(
+                            text = if (micPermissionStatus == PermissionGrantStatus.PERMANENTLY_DENIED) {
+                                "Mic blocked in Settings"
+                            } else {
+                                "Microphone permission required"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = HudNeonDim
+                        )
                     }
                 }
-                HudActionChip(
-                    label = if (isRecording) stringResource(R.string.action_stop_rec) else stringResource(R.string.action_start_rec),
-                    icon = if (isRecording) Icons.Filled.Stop else Icons.Filled.FiberManualRecord,
-                    selected = isRecording,
-                    onClick = { if (isRecording) onStopRecording() else onStartRecording() },
-                    testTagName = "hub_record_toggle_button"
-                )
+
+                if (micPermissionStatus != PermissionGrantStatus.GRANTED && !isRecording) {
+                    val permDenied = micPermissionStatus == PermissionGrantStatus.PERMANENTLY_DENIED
+                    HudActionChip(
+                        label = if (permDenied) "SETTINGS" else "ENABLE MIC",
+                        icon = if (permDenied) Icons.Filled.Settings else Icons.Filled.Mic,
+                        selected = true,
+                        onClick = { if (permDenied) onOpenAppSettings() else onRequestMicPermission() },
+                        testTagName = "hub_enable_mic_button"
+                    )
+                } else {
+                    HudActionChip(
+                        label = if (isRecording) stringResource(R.string.action_stop_rec) else stringResource(R.string.action_start_rec),
+                        icon = if (isRecording) Icons.Filled.Stop else Icons.Filled.FiberManualRecord,
+                        selected = isRecording,
+                        onClick = { if (isRecording) onStopRecording() else onStartRecording() },
+                        testTagName = "hub_record_toggle_button"
+                    )
+                }
             }
 
             if (isRecording) {

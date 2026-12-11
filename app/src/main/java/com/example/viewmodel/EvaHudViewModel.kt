@@ -1,13 +1,16 @@
 package com.example.viewmodel
 
 import android.app.Application
-import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiCallState
 import com.example.ai.DeviceActionType
+import com.example.ai.EvaAiClient
+import com.example.ai.EvaAiErrorClassifier
 import com.example.ai.EvaAiRepository
 import com.example.ai.EvaHudResponse
+import com.example.ai.EvaInvalidResponseException
+import com.example.ai.EvaOfflineException
 import com.example.ai.HudMode
 import com.example.data.AudioRecordingEntity
 import com.example.data.EvaDatabase
@@ -16,9 +19,16 @@ import com.example.data.HudPreferences
 import com.example.data.HudTaskEntity
 import com.example.data.TelepromptScriptEntity
 import com.example.data.VoiceNoteEntity
+import com.example.data.WeatherDataSource
+import com.example.data.WeatherOutcome
 import com.example.data.WeatherRepository
 import com.example.data.WeatherSnapshot
+import com.example.diagnostics.EvaLogger
+import com.example.hardware.AndroidNetworkMonitor
 import com.example.hardware.CameraFrameHolder
+import com.example.hardware.HudPermissionSnapshot
+import com.example.hardware.NetworkStatusProvider
+import com.example.ui.components.CameraSensorState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -34,8 +44,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-
-private const val TAG = "EvaHudViewModel"
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface HudEffect {
     data class Speak(val text: String) : HudEffect
@@ -60,6 +71,9 @@ data class EvaHudUiState(
     val autoVisionScan: Boolean = false,
     val wakePulseActive: Boolean = false,
     val statusBanner: String? = null,
+    val isOnline: Boolean = true,
+    val cameraSensorState: CameraSensorState = CameraSensorState.PERMISSION_REQUIRED,
+    val permissions: HudPermissionSnapshot = HudPermissionSnapshot(),
     // Conversate state
     val transcriptLines: List<String> = emptyList(),
     val conversationCues: List<String> = emptyList(),
@@ -74,21 +88,35 @@ data class EvaHudUiState(
     val weatherState: WeatherSnapshot? = null,
     val isWeatherLoading: Boolean = false,
     val weatherError: String? = null,
+    val weatherNeedsLocationPermission: Boolean = false,
     val lastNavigationDestination: String? = null
 )
 
-class EvaHudViewModel(application: Application) : AndroidViewModel(application) {
+class EvaHudViewModel internal constructor(
+    application: Application,
+    private val aiClient: EvaAiClient,
+    private val localRepository: EvaLocalRepository,
+    private val weatherDataSource: WeatherDataSource,
+    private val networkStatusProvider: NetworkStatusProvider
+) : AndroidViewModel(application) {
+
+    @Suppress("unused")
+    constructor(application: Application) : this(
+        application = application,
+        aiClient = EvaAiRepository(),
+        localRepository = EvaLocalRepository(
+            context = application.applicationContext,
+            dao = EvaDatabase.getInstance(application.applicationContext).evaDao()
+        ),
+        weatherDataSource = WeatherRepository(application.applicationContext),
+        networkStatusProvider = AndroidNetworkMonitor(application.applicationContext).apply { start() }
+    )
 
     val cameraFrameHolder = CameraFrameHolder()
 
-    private val aiRepository = EvaAiRepository()
-    private val localRepository = EvaLocalRepository(
-        context = application.applicationContext,
-        dao = EvaDatabase.getInstance(application.applicationContext).evaDao()
+    private val _uiState = MutableStateFlow(
+        EvaHudUiState(isOnline = networkStatusProvider.isOnline.value)
     )
-    private val weatherRepository = WeatherRepository(application.applicationContext)
-
-    private val _uiState = MutableStateFlow(EvaHudUiState())
     val uiState: StateFlow<EvaHudUiState> = _uiState.asStateFlow()
 
     private val _effects = MutableSharedFlow<HudEffect>(extraBufferCapacity = 16)
@@ -127,6 +155,20 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     private var autoScanJob: Job? = null
     private var activeAiJob: Job? = null
     private var lastSubmittedCommand: String? = null
+    private var lastForceCapture: Boolean = false
+
+    // Request deduplication & monotonic sequence guard
+    private val requestIdGen = AtomicLong(0L)
+    private var activeRequestId: Long = 0L
+    private var inFlightSignature: String? = null
+    private var lastCompletedSignature: String? = null
+    private var lastCompletedAtMs: Long = 0L
+
+    // Device action idempotency & cooldown guard
+    private val actionMutex = Mutex()
+    private val executedResponseIds = mutableSetOf<Long>()
+    private var lastActionKey: String? = null
+    private var lastActionAtMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -139,6 +181,42 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+        viewModelScope.launch {
+            networkStatusProvider.isOnline.collect { online ->
+                _uiState.update { it.copy(isOnline = online) }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        (networkStatusProvider as? AndroidNetworkMonitor)?.stop()
+    }
+
+    fun updatePermissions(snapshot: HudPermissionSnapshot) {
+        val prev = _uiState.value.permissions
+        _uiState.update { it.copy(permissions = snapshot) }
+        if (prev.hasCamera && !snapshot.hasCamera) {
+            EvaLogger.warn("PERM", "camera_permission_revoked")
+            stopAutoVisionScan()
+            _uiState.update { it.copy(statusBanner = "CAMERA ACCESS REVOKED") }
+        }
+        if (prev.hasMicrophone && !snapshot.hasMicrophone) {
+            EvaLogger.warn("PERM", "mic_permission_revoked")
+            _uiState.update { it.copy(statusBanner = "MICROPHONE ACCESS REVOKED") }
+        }
+        if (!prev.hasLocation && snapshot.hasLocation && _uiState.value.activeMode == HudMode.HUB) {
+            refreshWeather()
+        }
+    }
+
+    fun updateCameraSensorState(state: CameraSensorState) {
+        _uiState.update { it.copy(cameraSensorState = state) }
+    }
+
+    fun refreshConnectivity() {
+        val online = networkStatusProvider.refreshNow()
+        _uiState.update { it.copy(isOnline = online) }
     }
 
     fun selectMode(mode: HudMode) {
@@ -170,16 +248,17 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         when (_uiState.value.activeMode) {
             HudMode.CONVERSATE -> {
                 _uiState.update { state ->
-                    state.copy(transcriptLines = (state.transcriptLines + cleaned).takeLast(14))
+                    if (state.transcriptLines.lastOrNull() == cleaned) state
+                    else state.copy(transcriptLines = (state.transcriptLines + cleaned).takeLast(14))
                 }
             }
             HudMode.TRANSLATE -> {
                 translateUtterance(cleaned)
             }
             else -> {
-                // Keep a rolling transcript buffer even in other modes so user can switch to Conversate seamlessly
                 _uiState.update { state ->
-                    state.copy(transcriptLines = (state.transcriptLines + cleaned).takeLast(14))
+                    if (state.transcriptLines.lastOrNull() == cleaned) state
+                    else state.copy(transcriptLines = (state.transcriptLines + cleaned).takeLast(14))
                 }
             }
         }
@@ -187,21 +266,58 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
 
     /**
      * Primary entry point for "Hey Eva <command>", tap-to-speak, or typed HUD commands.
+     * Prevents duplicate in-flight requests and rapid duplicate voice re-triggers.
      */
-    fun submitEvaCommand(rawCommand: String, forceCaptureCamera: Boolean = false) {
+    fun submitEvaCommand(
+        rawCommand: String,
+        forceCaptureCamera: Boolean = false,
+        allowDuplicate: Boolean = false
+    ) {
         val command = rawCommand.trim()
         if (command.isEmpty()) return
-        lastSubmittedCommand = command
 
         val currentMode = _uiState.value.activeMode
-        val lower = command.lowercase()
+        val signature = command.lowercase()
+        val now = System.currentTimeMillis()
 
-        // Fast-path local task voice addition while still querying Eva for conversational confirmation
+        if (!allowDuplicate) {
+            if (inFlightSignature == signature && activeAiJob?.isActive == true) {
+                EvaLogger.info("AI", "suppressed_duplicate_inflight", "mode" to currentMode.apiName)
+                return
+            }
+            if (lastCompletedSignature == signature && (now - lastCompletedAtMs) < 2_500L) {
+                EvaLogger.info("AI", "suppressed_duplicate_cooldown", "mode" to currentMode.apiName)
+                return
+            }
+        }
+
+        lastSubmittedCommand = command
+        lastForceCapture = forceCaptureCamera
+
+        if (!networkStatusProvider.refreshNow()) {
+            EvaLogger.info("AI", "blocked_offline", "mode" to currentMode.apiName)
+            _uiState.update {
+                it.copy(
+                    isOnline = false,
+                    aiState = AiCallState.Error(
+                        message = "Offline: No internet connection. Notes, Tasks, Teleprompter, and Audio Recorder still work locally.",
+                        isOffline = true
+                    )
+                )
+            }
+            return
+        }
+
+        val lower = command.lowercase()
         val wantsCamera = forceCaptureCamera ||
             currentMode == HudMode.VISION ||
             listOf("what is", "identify", "scan", "look", "see", "kya hai", "dekho", "read", "translate this", "front").any {
                 it in lower
             }
+
+        val requestId = requestIdGen.incrementAndGet()
+        activeRequestId = requestId
+        inFlightSignature = signature
 
         activeAiJob?.cancel()
         activeAiJob = viewModelScope.launch {
@@ -214,24 +330,45 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val frame = if (wantsCamera) cameraFrameHolder.captureDownscaledFrame() else null
                 val contextInfo = buildModeContext(currentMode)
-                val response = aiRepository.queryEvaHud(
+                val response = aiClient.queryEvaHud(
                     userPrompt = command,
                     activeMode = currentMode,
                     cameraFrame = frame,
                     extraContext = contextInfo
                 )
+                if (requestId != activeRequestId) return@launch
+
+                lastCompletedSignature = signature
+                lastCompletedAtMs = System.currentTimeMillis()
                 applyEvaResponse(response, rawUserCommand = command)
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Eva AI request timed out", e)
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "request_timeout", "mode" to currentMode.apiName, throwable = e)
                 _uiState.update {
-                    it.copy(aiState = AiCallState.Error("Gemini timed out. Tap retry to query Eva again."))
+                    it.copy(aiState = AiCallState.Error("Gemini timed out. Tap Retry to query Eva again."))
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Eva AI query failed", e)
+            } catch (e: EvaOfflineException) {
+                if (requestId != activeRequestId) return@launch
                 _uiState.update {
-                    it.copy(aiState = AiCallState.Error(e.localizedMessage ?: "Eva AI request failed."))
+                    it.copy(aiState = AiCallState.Error(e.message ?: "Offline.", isOffline = true))
+                }
+            } catch (e: EvaInvalidResponseException) {
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "invalid_json_response", "mode" to currentMode.apiName, throwable = e)
+                _uiState.update {
+                    it.copy(aiState = AiCallState.Error(e.message ?: "Eva received an unreadable response."))
+                }
+            } catch (e: Exception) {
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "query_failed", "mode" to currentMode.apiName, throwable = e)
+                _uiState.update {
+                    it.copy(aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e)))
+                }
+            } finally {
+                if (requestId == activeRequestId) {
+                    inFlightSignature = null
                 }
             }
         }
@@ -240,7 +377,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     fun retryLastCommand() {
         val cmd = lastSubmittedCommand
         if (!cmd.isNullOrBlank()) {
-            submitEvaCommand(cmd)
+            submitEvaCommand(cmd, forceCaptureCamera = lastForceCapture, allowDuplicate = true)
         } else {
             scanCurrentScene()
         }
@@ -249,24 +386,41 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     fun scanCurrentScene() {
         submitEvaCommand(
             rawCommand = "Identify the primary object or scene in front of me with bounding box coordinates and concise AR HUD info.",
-            forceCaptureCamera = true
+            forceCaptureCamera = true,
+            allowDuplicate = true
         )
     }
 
     fun toggleAutoVisionScan() {
-        val next = !_uiState.value.autoVisionScan
-        _uiState.update { it.copy(autoVisionScan = next) }
+        if (_uiState.value.autoVisionScan) {
+            stopAutoVisionScan()
+            return
+        }
+        if (!_uiState.value.permissions.hasCamera) {
+            _uiState.update { it.copy(statusBanner = "GRANT CAMERA FOR AUTO SCAN") }
+            return
+        }
+        _uiState.update { it.copy(autoVisionScan = true) }
         autoScanJob?.cancel()
-        if (next) {
-            autoScanJob = viewModelScope.launch {
-                while (isActive && _uiState.value.autoVisionScan) {
-                    if (_uiState.value.activeMode == HudMode.VISION && _uiState.value.aiState !is AiCallState.Loading) {
-                        scanCurrentScene()
-                    }
-                    delay(9_000L)
+        autoScanJob = viewModelScope.launch {
+            while (isActive && _uiState.value.autoVisionScan) {
+                if (
+                    _uiState.value.activeMode == HudMode.VISION &&
+                    _uiState.value.permissions.hasCamera &&
+                    _uiState.value.aiState !is AiCallState.Loading &&
+                    networkStatusProvider.refreshNow()
+                ) {
+                    scanCurrentScene()
                 }
+                delay(9_000L)
             }
         }
+    }
+
+    fun stopAutoVisionScan() {
+        autoScanJob?.cancel()
+        autoScanJob = null
+        _uiState.update { it.copy(autoVisionScan = false) }
     }
 
     fun clearHudProjection() {
@@ -282,22 +436,35 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     // --- Conversate Mode ---
 
     fun generateConversationCues() {
+        if (!networkStatusProvider.refreshNow()) {
+            _uiState.update {
+                it.copy(
+                    isOnline = false,
+                    aiState = AiCallState.Error("Offline: AI Cues require internet. Live note saving still works locally.", isOffline = true)
+                )
+            }
+            return
+        }
         val recent = _uiState.value.transcriptLines.takeLast(6).joinToString(" | ")
         val prompt = if (recent.isNotBlank()) {
             "Based on this live conversation transcript, give me 3 ultra-concise AR talking cues or smart reply points: \"$recent\""
         } else {
             "Give me 3 concise conversation starter cues for a smart glasses demo."
         }
+        val requestId = requestIdGen.incrementAndGet()
+        activeRequestId = requestId
+
         activeAiJob?.cancel()
         activeAiJob = viewModelScope.launch {
             _uiState.update { it.copy(aiState = AiCallState.Loading("GENERATING AI CUES…")) }
             try {
-                val response = aiRepository.queryEvaHud(
+                val response = aiClient.queryEvaHud(
                     userPrompt = prompt,
                     activeMode = HudMode.CONVERSATE,
                     cameraFrame = null,
                     extraContext = "Return concise talking cues in hud_lines."
                 )
+                if (requestId != activeRequestId) return@launch
                 _uiState.update {
                     it.copy(
                         aiState = AiCallState.Success(response),
@@ -306,13 +473,15 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI cues timed out", e)
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "cues_timeout", throwable = e)
                 _uiState.update { it.copy(aiState = AiCallState.Error("Cue generation timed out. Please retry.")) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "AI cues failed", e)
-                _uiState.update { it.copy(aiState = AiCallState.Error(e.localizedMessage ?: "Failed to generate cues.")) }
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "cues_failed", throwable = e)
+                _uiState.update { it.copy(aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))) }
             }
         }
     }
@@ -328,7 +497,12 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             val title = customTitle?.trim().takeIf { !it.isNullOrBlank() }
                 ?: content.lineSequence().first().take(34)
             localRepository.saveVoiceNote(title = title, content = content, sourceMode = "conversate")
-            _uiState.update { it.copy(statusBanner = "VOICE NOTE SAVED LOCALLY") }
+                .onSuccess {
+                    _uiState.update { it.copy(statusBanner = "VOICE NOTE SAVED LOCALLY") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusBanner = err.localizedMessage ?: "FAILED TO SAVE NOTE") }
+                }
         }
     }
 
@@ -341,7 +515,10 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteVoiceNote(id: Long) {
-        viewModelScope.launch { localRepository.deleteVoiceNote(id) }
+        viewModelScope.launch {
+            localRepository.deleteVoiceNote(id)
+                .onFailure { _uiState.update { it.copy(statusBanner = "FAILED TO DELETE NOTE") } }
+        }
     }
 
     // --- Live Translate Mode ---
@@ -353,18 +530,30 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     fun translateUtterance(sourceText: String) {
         val cleaned = sourceText.trim()
         if (cleaned.isEmpty()) return
+        if (!networkStatusProvider.refreshNow()) {
+            _uiState.update {
+                it.copy(
+                    isOnline = false,
+                    aiState = AiCallState.Error("Offline: Live translation needs internet access.", isOffline = true)
+                )
+            }
+            return
+        }
         val targetLang = preferences.value.translateTargetLang
+        val requestId = requestIdGen.incrementAndGet()
+        activeRequestId = requestId
 
         activeAiJob?.cancel()
         activeAiJob = viewModelScope.launch {
             _uiState.update { it.copy(aiState = AiCallState.Loading("TRANSLATING -> ${targetLang.uppercase()}…")) }
             try {
-                val response = aiRepository.queryEvaHud(
+                val response = aiClient.queryEvaHud(
                     userPrompt = "Translate the following speech cleanly into $targetLang. Put the translated subtitle in hud_lines[0] and original language tag in hud_title: \"$cleaned\"",
                     activeMode = HudMode.TRANSLATE,
                     cameraFrame = null,
                     extraContext = "Target language: $targetLang"
                 )
+                if (requestId != activeRequestId) return@launch
                 val translated = response.hudLines.joinToString(" ").ifBlank { response.spokenReply }
                 val entry = TranslateEntry(
                     sourceText = cleaned,
@@ -380,19 +569,33 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Translation timed out", e)
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "translate_timeout", throwable = e)
                 _uiState.update { it.copy(aiState = AiCallState.Error("Translation timed out. Please try again.")) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Translation failed", e)
-                _uiState.update { it.copy(aiState = AiCallState.Error(e.localizedMessage ?: "Translation failed.")) }
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "translate_failed", throwable = e)
+                _uiState.update { it.copy(aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))) }
             }
         }
     }
 
     fun translateCameraText() {
+        if (!networkStatusProvider.refreshNow()) {
+            _uiState.update {
+                it.copy(
+                    isOnline = false,
+                    aiState = AiCallState.Error("Offline: Visual translation needs internet access.", isOffline = true)
+                )
+            }
+            return
+        }
         val targetLang = preferences.value.translateTargetLang
+        val requestId = requestIdGen.incrementAndGet()
+        activeRequestId = requestId
+
         activeAiJob?.cancel()
         activeAiJob = viewModelScope.launch {
             _uiState.update { it.copy(aiState = AiCallState.Loading("SCANNING VISUAL TEXT…")) }
@@ -404,12 +607,13 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     return@launch
                 }
-                val response = aiRepository.queryEvaHud(
+                val response = aiClient.queryEvaHud(
                     userPrompt = "Read any visible text, signs, labels, or menus in this camera frame and translate it into $targetLang. Provide bounding_box around the text region and concise translated subtitle lines in hud_lines.",
                     activeMode = HudMode.TRANSLATE,
                     cameraFrame = frame,
                     extraContext = "Live Camera Visual Translate -> $targetLang"
                 )
+                if (requestId != activeRequestId) return@launch
                 val translated = response.hudLines.joinToString(" ").ifBlank { response.spokenReply }
                 val entry = TranslateEntry(
                     sourceText = response.objectLabel ?: "CAMERA TEXT",
@@ -425,13 +629,15 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Camera text translation timed out", e)
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "camera_translate_timeout", throwable = e)
                 _uiState.update { it.copy(aiState = AiCallState.Error("Visual translation timed out.")) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Camera text translation failed", e)
-                _uiState.update { it.copy(aiState = AiCallState.Error(e.localizedMessage ?: "Visual translation failed.")) }
+                if (requestId != activeRequestId) return@launch
+                EvaLogger.error("AI", "camera_translate_failed", throwable = e)
+                _uiState.update { it.copy(aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))) }
             }
         }
     }
@@ -457,8 +663,13 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     fun saveCustomScript(title: String, body: String) {
         if (body.isBlank()) return
         viewModelScope.launch {
-            val id = localRepository.saveScript(title.ifBlank { "Untitled Script" }, body)
-            _uiState.update { it.copy(selectedScriptId = id, statusBanner = "SCRIPT SAVED") }
+            localRepository.saveScript(title.ifBlank { "Untitled Script" }, body)
+                .onSuccess { id ->
+                    _uiState.update { it.copy(selectedScriptId = id, statusBanner = "SCRIPT SAVED") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusBanner = err.localizedMessage ?: "FAILED TO SAVE SCRIPT") }
+                }
         }
     }
 
@@ -474,26 +685,45 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     fun generateAiTelepromptScript(topic: String) {
         val cleaned = topic.trim()
         if (cleaned.isEmpty()) return
+        if (!networkStatusProvider.refreshNow()) {
+            _uiState.update {
+                it.copy(
+                    isOnline = false,
+                    aiState = AiCallState.Error("Offline: AI Script Writer requires internet. You can still write custom scripts offline.", isOffline = true)
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isGeneratingScript = true, statusBanner = "WRITING SCRIPT…") }
             try {
-                val (title, body) = aiRepository.generateTelepromptScript(cleaned)
-                val id = localRepository.saveScript(title, body)
-                _uiState.update {
-                    it.copy(
-                        selectedScriptId = id,
-                        isGeneratingScript = false,
-                        statusBanner = "AI SCRIPT READY"
-                    )
-                }
+                val (title, body) = aiClient.generateTelepromptScript(cleaned)
+                localRepository.saveScript(title, body)
+                    .onSuccess { id ->
+                        _uiState.update {
+                            it.copy(
+                                selectedScriptId = id,
+                                isGeneratingScript = false,
+                                statusBanner = "AI SCRIPT READY"
+                            )
+                        }
+                    }
+                    .onFailure { err ->
+                        _uiState.update {
+                            it.copy(
+                                isGeneratingScript = false,
+                                statusBanner = err.localizedMessage ?: "SCRIPT SAVE FAILED"
+                            )
+                        }
+                    }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Teleprompt script generation failed", e)
+                EvaLogger.error("AI", "teleprompt_gen_failed", throwable = e)
                 _uiState.update {
                     it.copy(
                         isGeneratingScript = false,
-                        aiState = AiCallState.Error(e.localizedMessage ?: "Failed to generate script.")
+                        aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))
                     )
                 }
             }
@@ -504,26 +734,65 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshWeather(cityQuery: String? = null) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isWeatherLoading = true, weatherError = null) }
-            weatherRepository.fetchWeather(cityQuery)
-                .onSuccess { snapshot ->
+            val online = networkStatusProvider.refreshNow()
+            _uiState.update {
+                it.copy(
+                    isOnline = online,
+                    isWeatherLoading = true,
+                    weatherError = null,
+                    weatherNeedsLocationPermission = false
+                )
+            }
+            when (val outcome = weatherDataSource.fetchWeather(cityQuery = cityQuery, isOnline = online)) {
+                is WeatherOutcome.Success -> {
                     _uiState.update {
                         it.copy(
-                            weatherState = snapshot,
+                            weatherState = outcome.snapshot,
                             isWeatherLoading = false,
-                            weatherError = null
+                            weatherError = null,
+                            weatherNeedsLocationPermission = false
                         )
                     }
                 }
-                .onFailure { err ->
-                    Log.e(TAG, "Weather fetch failed", err)
+                WeatherOutcome.LocationPermissionRequired -> {
                     _uiState.update {
                         it.copy(
+                            weatherState = null,
                             isWeatherLoading = false,
-                            weatherError = err.localizedMessage ?: "Weather unavailable."
+                            weatherNeedsLocationPermission = true,
+                            weatherError = "Location permission denied. Grant Location for local weather or enter a city below."
                         )
                     }
                 }
+                is WeatherOutcome.LocationUnavailable -> {
+                    _uiState.update {
+                        it.copy(
+                            weatherState = null,
+                            isWeatherLoading = false,
+                            weatherNeedsLocationPermission = false,
+                            weatherError = outcome.reason
+                        )
+                    }
+                }
+                WeatherOutcome.NetworkOffline -> {
+                    _uiState.update {
+                        it.copy(
+                            isWeatherLoading = false,
+                            weatherNeedsLocationPermission = false,
+                            weatherError = "Offline: Live weather unavailable without internet."
+                        )
+                    }
+                }
+                is WeatherOutcome.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isWeatherLoading = false,
+                            weatherNeedsLocationPermission = false,
+                            weatherError = outcome.message
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -544,7 +813,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         if (cleaned.isEmpty()) return
         viewModelScope.launch {
             localRepository.addTask(cleaned)
-            _uiState.update { it.copy(statusBanner = "TASK ADDED") }
+                .onSuccess { _uiState.update { it.copy(statusBanner = "TASK ADDED") } }
+                .onFailure { _uiState.update { it.copy(statusBanner = "FAILED TO SAVE TASK") } }
         }
     }
 
@@ -559,7 +829,12 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     fun onRecordingSaved(label: String, filePath: String, durationSec: Int) {
         viewModelScope.launch {
             localRepository.addRecording(label = label, filePath = filePath, durationSec = durationSec)
-            _uiState.update { it.copy(statusBanner = "RECORDING SAVED (${durationSec}s)") }
+                .onSuccess {
+                    _uiState.update { it.copy(statusBanner = "RECORDING SAVED (${durationSec}s)") }
+                }
+                .onFailure {
+                    _uiState.update { it.copy(statusBanner = "FAILED TO SAVE RECORDING METADATA") }
+                }
         }
     }
 
@@ -594,7 +869,6 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun applyEvaResponse(response: EvaHudResponse, rawUserCommand: String) {
-        // Switch HUD mode if Gemini explicitly targeted a mode
         val suggestedMode = HudMode.fromApiMode(response.mode)
         _uiState.update { current ->
             val updatedCues = if (suggestedMode == HudMode.CONVERSATE || response.mode == "conversate") {
@@ -622,13 +896,43 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        // Handle weather mode live refresh
         if (response.mode.equals("weather", ignoreCase = true)) {
             refreshWeather(response.deviceAction.payload.takeIf { it.isNotBlank() })
         }
 
-        // Execute device action returned by Gemini
-        when (response.deviceAction.type) {
+        executeDeviceActionIdempotently(response, rawUserCommand)
+
+        if (preferences.value.ttsEnabled && response.spokenReply.isNotBlank()) {
+            _effects.tryEmit(HudEffect.Speak(response.spokenReply))
+        }
+    }
+
+    private suspend fun executeDeviceActionIdempotently(
+        response: EvaHudResponse,
+        rawUserCommand: String
+    ) {
+        val actionType = response.deviceAction.type
+        if (actionType == DeviceActionType.NONE) return
+
+        actionMutex.withLock {
+            if (!executedResponseIds.add(response.responseId)) {
+                EvaLogger.info("ACTION", "suppressed_duplicate_response_id", "type" to actionType.wireValue)
+                return
+            }
+
+            val payload = response.deviceAction.payload.trim()
+            val actionKey = "${actionType.wireValue}:${payload.lowercase()}"
+            val now = System.currentTimeMillis()
+            if (lastActionKey == actionKey && (now - lastActionAtMs) < 3_500L) {
+                EvaLogger.info("ACTION", "suppressed_duplicate_cooldown", "type" to actionType.wireValue)
+                return
+            }
+            lastActionKey = actionKey
+            lastActionAtMs = now
+        }
+
+        EvaLogger.info("ACTION", "executing", "type" to response.deviceAction.type.wireValue)
+        when (actionType) {
             DeviceActionType.SAVE_NOTE -> {
                 val payload = response.deviceAction.payload.ifBlank {
                     response.hudLines.joinToString(" ").ifBlank { rawUserCommand }
@@ -637,8 +941,11 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     title = response.hudTitle.ifBlank { "Eva Voice Note" },
                     content = payload,
                     sourceMode = response.mode
-                )
-                _uiState.update { it.copy(statusBanner = "NOTE SAVED LOCALLY") }
+                ).onSuccess {
+                    _uiState.update { it.copy(statusBanner = "NOTE SAVED LOCALLY") }
+                }.onFailure {
+                    _uiState.update { it.copy(statusBanner = "NOTE SAVE FAILED") }
+                }
             }
             DeviceActionType.START_RECORDING -> {
                 _effects.tryEmit(HudEffect.StartRecording(response.deviceAction.payload))
@@ -654,11 +961,6 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 clearHudProjection()
             }
             DeviceActionType.NONE -> Unit
-        }
-
-        // Speak natural reply if TTS enabled
-        if (preferences.value.ttsEnabled && response.spokenReply.isNotBlank()) {
-            _effects.tryEmit(HudEffect.Speak(response.spokenReply))
         }
     }
 }

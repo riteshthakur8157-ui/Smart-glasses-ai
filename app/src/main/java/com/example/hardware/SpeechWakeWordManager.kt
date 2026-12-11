@@ -1,20 +1,21 @@
 package com.example.hardware
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.util.Log
+import androidx.core.content.ContextCompat
+import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
-
-private const val TAG = "SpeechWakeWord"
 
 enum class SpeechListeningState {
     IDLE,
@@ -26,14 +27,16 @@ enum class SpeechListeningState {
 }
 
 /**
- * Wraps Android SpeechRecognizer to detect the "Hey Eva" wake word,
- * capture direct voice commands, and stream live transcription for Conversate/Translate modes.
+ * Wraps Android SpeechRecognizer to detect "Hey Eva", capture direct commands,
+ * and stream live speech lines while deduplicating OEM double-result callbacks and
+ * respecting runtime permission revocation and backgrounding.
  */
 class SpeechWakeWordManager(
     private val context: Context,
     private val onWakeTriggered: () -> Unit,
     private val onCommandCaptured: (String) -> Unit,
-    private val onContinuousSpeechLine: (String) -> Unit
+    private val onContinuousSpeechLine: (String) -> Unit,
+    private val onPermissionRevoked: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
@@ -53,6 +56,10 @@ class SpeechWakeWordManager(
     private var isDirectCapture = false
     private var lastLocaleTag: String = Locale.getDefault().toLanguageTag()
 
+    // Duplicate callback suppression
+    private var lastFinalTranscript: String = ""
+    private var lastFinalAtMs: Long = 0L
+
     private val wakePatterns = listOf(
         Regex("\\b(?:hey|hi|ok|okay|hello)?\\s*e+v+a+\\b", RegexOption.IGNORE_CASE),
         Regex("\\b(?:hey|hi|ok)\\s+a+v+a+\\b", RegexOption.IGNORE_CASE),
@@ -67,9 +74,19 @@ class SpeechWakeWordManager(
 
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
     fun startStandby(localeTag: String = Locale.getDefault().toLanguageTag()) {
         mainHandler.post {
             lastLocaleTag = localeTag
+            if (!hasMicPermission()) {
+                keepRunning = false
+                _state.value = SpeechListeningState.IDLE
+                onPermissionRevoked()
+                return@post
+            }
             if (!isAvailable()) {
                 _state.value = SpeechListeningState.UNAVAILABLE
                 return@post
@@ -85,6 +102,12 @@ class SpeechWakeWordManager(
 
     fun startDirectCommandCapture() {
         mainHandler.post {
+            if (!hasMicPermission()) {
+                keepRunning = false
+                _state.value = SpeechListeningState.IDLE
+                onPermissionRevoked()
+                return@post
+            }
             if (!isAvailable()) {
                 _state.value = SpeechListeningState.UNAVAILABLE
                 return@post
@@ -106,6 +129,7 @@ class SpeechWakeWordManager(
             mainHandler.removeCallbacks(restartRunnable)
             stopRecognizerInternal()
             _rmsLevel.value = 0f
+            _partialText.value = ""
             if (_state.value != SpeechListeningState.UNAVAILABLE) {
                 _state.value = SpeechListeningState.PAUSED
             }
@@ -115,6 +139,11 @@ class SpeechWakeWordManager(
     fun resumeIfEnabled(enabled: Boolean) {
         mainHandler.post {
             isPausedExternally = false
+            if (!hasMicPermission()) {
+                stopAllInternal()
+                onPermissionRevoked()
+                return@post
+            }
             if (enabled && keepRunning) {
                 isDirectCapture = false
                 _state.value = if (awaitNextAsCommand) {
@@ -124,23 +153,25 @@ class SpeechWakeWordManager(
                 }
                 scheduleRestart(350L)
             } else if (!enabled) {
-                stopAll()
+                stopAllInternal()
             }
         }
     }
 
     fun stopAll() {
-        mainHandler.post {
-            keepRunning = false
-            isDirectCapture = false
-            awaitNextAsCommand = false
-            mainHandler.removeCallbacks(restartRunnable)
-            stopRecognizerInternal()
-            _partialText.value = ""
-            _rmsLevel.value = 0f
-            if (_state.value != SpeechListeningState.UNAVAILABLE) {
-                _state.value = SpeechListeningState.IDLE
-            }
+        mainHandler.post { stopAllInternal() }
+    }
+
+    private fun stopAllInternal() {
+        keepRunning = false
+        isDirectCapture = false
+        awaitNextAsCommand = false
+        mainHandler.removeCallbacks(restartRunnable)
+        stopRecognizerInternal()
+        _partialText.value = ""
+        _rmsLevel.value = 0f
+        if (_state.value != SpeechListeningState.UNAVAILABLE) {
+            _state.value = SpeechListeningState.IDLE
         }
     }
 
@@ -162,13 +193,18 @@ class SpeechWakeWordManager(
 
     private fun scheduleRestart(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
-        if (keepRunning && !isPausedExternally) {
+        if (keepRunning && !isPausedExternally && hasMicPermission()) {
             mainHandler.postDelayed(restartRunnable, delayMs)
         }
     }
 
     private fun beginRecognitionInternal() {
         if (isPausedExternally) return
+        if (!hasMicPermission()) {
+            stopAllInternal()
+            onPermissionRevoked()
+            return
+        }
         stopRecognizerInternal()
         val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
         if (sr == null) {
@@ -200,7 +236,12 @@ class SpeechWakeWordManager(
 
             override fun onError(error: Int) {
                 _rmsLevel.value = 0f
-                Log.d(TAG, "SpeechRecognizer error=$error")
+                EvaLogger.info("SPEECH", "recognizer_error", "code" to error)
+                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    stopAllInternal()
+                    onPermissionRevoked()
+                    return
+                }
                 if (isDirectCapture) {
                     isDirectCapture = false
                     awaitNextAsCommand = false
@@ -216,14 +257,9 @@ class SpeechWakeWordManager(
 
                 val backoffMs = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 450L
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1_100L
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                        keepRunning = false
-                        _state.value = SpeechListeningState.IDLE
-                        return
-                    }
-                    else -> 1_400L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 500L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1_200L
+                    else -> 1_500L
                 }
                 scheduleRestart(backoffMs)
             }
@@ -235,7 +271,16 @@ class SpeechWakeWordManager(
                 _partialText.value = ""
 
                 if (spoken.isNotEmpty()) {
-                    handleFinalTranscript(spoken)
+                    val now = System.currentTimeMillis()
+                    val normalized = spoken.lowercase()
+                    val isDuplicateCallback = normalized == lastFinalTranscript && (now - lastFinalAtMs) < 1_500L
+                    if (!isDuplicateCallback) {
+                        lastFinalTranscript = normalized
+                        lastFinalAtMs = now
+                        handleFinalTranscript(spoken)
+                    } else {
+                        EvaLogger.info("SPEECH", "suppressed_duplicate_callback")
+                    }
                 }
 
                 if (isDirectCapture) {
@@ -273,8 +318,8 @@ class SpeechWakeWordManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lastLocaleTag)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
-        runCatching { sr.startListening(intent) }.onFailure {
-            Log.w(TAG, "Failed to start SpeechRecognizer", it)
+        runCatching { sr.startListening(intent) }.onFailure { err ->
+            EvaLogger.warn("SPEECH", "start_listening_failed", throwable = err)
             scheduleRestart(1500L)
         }
     }

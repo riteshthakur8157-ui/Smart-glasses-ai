@@ -1,8 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -34,18 +36,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ai.HudMode
 import com.example.ai.configureAppCheck
+import com.example.diagnostics.EvaLogger
 import com.example.hardware.AudioRecorderManager
 import com.example.hardware.EvaTtsManager
+import com.example.hardware.PermissionGrantStatus
+import com.example.hardware.PermissionHelper
 import com.example.hardware.SpeechListeningState
 import com.example.hardware.SpeechWakeWordManager
 import com.example.ui.components.BoundingBoxOverlay
@@ -87,11 +95,19 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 @Composable
-private fun EvaSmartGlassesScreen(
+fun EvaSmartGlassesScreen(
     viewModel: EvaHudViewModel
 ) {
     val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val view = LocalView.current
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -101,34 +117,39 @@ private fun EvaSmartGlassesScreen(
     val scripts by viewModel.scripts.collectAsStateWithLifecycle()
     val recordings by viewModel.recordings.collectAsStateWithLifecycle()
 
-    var hasCameraPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
+    var askedPermissions by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var initialLaunchRequested by rememberSaveable { mutableStateOf(false) }
+
+    fun refreshPermissions() {
+        val snapshot = PermissionHelper.checkSnapshot(
+            context = context,
+            activity = activity,
+            askedPermissions = askedPermissions.toSet()
         )
-    }
-    var hasAudioPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        )
+        viewModel.updatePermissions(snapshot)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        hasCameraPermission = results[Manifest.permission.CAMERA] ?: hasCameraPermission
-        hasAudioPermission = results[Manifest.permission.RECORD_AUDIO] ?: hasAudioPermission
+        askedPermissions = (askedPermissions + results.keys).distinct()
+        refreshPermissions()
     }
 
-    // Request rear camera + mic access on launch for seamless AR smart glasses boot
+    // Request Camera & Microphone on initial launch while respecting existing grants
     LaunchedEffect(Unit) {
-        val needed = buildList {
-            if (!hasCameraPermission) add(Manifest.permission.CAMERA)
-            if (!hasAudioPermission) add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (needed.isNotEmpty()) {
-            permissionLauncher.launch(needed.toTypedArray())
+        refreshPermissions()
+        if (!initialLaunchRequested) {
+            initialLaunchRequested = true
+            val current = PermissionHelper.checkSnapshot(context, activity, askedPermissions.toSet())
+            val needed = buildList {
+                if (!current.hasCamera) add(Manifest.permission.CAMERA)
+                if (!current.hasMicrophone) add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (needed.isNotEmpty()) {
+                askedPermissions = (askedPermissions + needed).distinct()
+                permissionLauncher.launch(needed.toTypedArray())
+            }
         }
     }
 
@@ -148,7 +169,9 @@ private fun EvaSmartGlassesScreen(
                 if (speaking) {
                     speechManagerRef?.pauseTemporarily()
                 } else if (!recorderManager.isRecording.value) {
-                    speechManagerRef?.resumeIfEnabled(prefs.wakeWordEnabled && hasAudioPermission)
+                    speechManagerRef?.resumeIfEnabled(
+                        prefs.wakeWordEnabled && uiState.permissions.hasMicrophone
+                    )
                 }
             }
         )
@@ -159,7 +182,8 @@ private fun EvaSmartGlassesScreen(
             context = context.applicationContext,
             onWakeTriggered = { viewModel.onWakeWordDetected() },
             onCommandCaptured = { cmd -> viewModel.submitEvaCommand(cmd) },
-            onContinuousSpeechLine = { line -> viewModel.onContinuousSpeechCaptured(line) }
+            onContinuousSpeechLine = { line -> viewModel.onContinuousSpeechCaptured(line) },
+            onPermissionRevoked = { refreshPermissions() }
         ).also { speechManagerRef = it }
     }
 
@@ -167,8 +191,46 @@ private fun EvaSmartGlassesScreen(
     val partialSpeech by speechManager.partialText.collectAsStateWithLifecycle()
     val rmsLevel by speechManager.rmsLevel.collectAsStateWithLifecycle()
 
-    DisposableEffect(Unit) {
+    // Lifecycle-aware foreground/background/rotation/screen-lock recovery
+    DisposableEffect(lifecycleOwner, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    EvaLogger.info("LIFECYCLE", "on_resume")
+                    refreshPermissions()
+                    viewModel.refreshConnectivity()
+                    val snap = PermissionHelper.checkSnapshot(context, activity, askedPermissions.toSet())
+                    if (snap.hasMicrophone && prefs.wakeWordEnabled && !recorderManager.isRecording.value) {
+                        speechManager.startStandby()
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    val rotating = activity?.isChangingConfigurations == true
+                    EvaLogger.info("LIFECYCLE", "on_stop", "isConfigChange" to rotating)
+                    speechManager.pauseTemporarily()
+                    ttsManager.stop()
+                    recorderManager.stopPlayback()
+                    if (!rotating) {
+                        viewModel.stopAutoVisionScan()
+                        viewModel.setTelepromptPlaying(false)
+                        if (recorderManager.isRecording.value) {
+                            val finished = recorderManager.stopRecording()
+                            if (finished != null) {
+                                viewModel.onRecordingSaved(
+                                    label = finished.label,
+                                    filePath = finished.filePath,
+                                    durationSec = finished.durationSec
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             speechManager.destroy()
             recorderManager.release()
             ttsManager.shutdown()
@@ -176,9 +238,9 @@ private fun EvaSmartGlassesScreen(
     }
 
     // Sync wake-word continuous standby with permission, user toggle, and recording state
-    LaunchedEffect(hasAudioPermission, prefs.wakeWordEnabled, isRecording) {
+    LaunchedEffect(uiState.permissions.hasMicrophone, prefs.wakeWordEnabled, isRecording) {
         when {
-            !hasAudioPermission -> speechManager.stopAll()
+            !uiState.permissions.hasMicrophone -> speechManager.stopAll()
             isRecording -> speechManager.pauseTemporarily()
             prefs.wakeWordEnabled -> speechManager.startStandby()
             else -> speechManager.stopAll()
@@ -201,10 +263,11 @@ private fun EvaSmartGlassesScreen(
                     runCatching { context.startActivity(mapIntent) }
                 }
                 is HudEffect.StartRecording -> {
-                    if (hasAudioPermission) {
+                    if (uiState.permissions.hasMicrophone) {
                         speechManager.pauseTemporarily()
                         recorderManager.startRecording(effect.label)
                     } else {
+                        askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
                         permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                     }
                 }
@@ -218,7 +281,6 @@ private fun EvaSmartGlassesScreen(
         }
     }
 
-    // Back returns from secondary modes to primary Vision viewfinder
     if (uiState.activeMode != HudMode.VISION) {
         BackHandler {
             viewModel.selectMode(HudMode.VISION)
@@ -230,8 +292,9 @@ private fun EvaSmartGlassesScreen(
 
         // Layer 1: Full-screen live rear camera background (or optical lens fallback)
         CameraBackgroundLayer(
-            hasCameraPermission = hasCameraPermission,
+            hasCameraPermission = uiState.permissions.hasCamera,
             cameraFrameHolder = viewModel.cameraFrameHolder,
+            onCameraSensorStateChanged = viewModel::updateCameraSensorState,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -264,7 +327,6 @@ private fun EvaSmartGlassesScreen(
                     .imePadding(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Top Telemetry Strip
                 HudTopTelemetryBar(
                     speechState = speechState,
                     rmsLevel = rmsLevel,
@@ -272,22 +334,28 @@ private fun EvaSmartGlassesScreen(
                     recordingSeconds = recordingSeconds,
                     ttsEnabled = prefs.ttsEnabled,
                     wakePulseActive = uiState.wakePulseActive,
+                    isOnline = uiState.isOnline,
+                    hasMicPermission = uiState.permissions.hasMicrophone,
                     onToggleTts = {
                         val next = !prefs.ttsEnabled
                         viewModel.setTtsEnabled(next)
                         if (!next) ttsManager.stop()
                     },
                     onToggleWakeListening = {
-                        if (!hasAudioPermission) {
-                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                        } else {
-                            viewModel.setWakeWordEnabled(!prefs.wakeWordEnabled)
+                        when (uiState.permissions.microphone) {
+                            PermissionGrantStatus.GRANTED ->
+                                viewModel.setWakeWordEnabled(!prefs.wakeWordEnabled)
+                            PermissionGrantStatus.DENIED -> {
+                                askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
+                                permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                            }
+                            PermissionGrantStatus.PERMANENTLY_DENIED ->
+                                PermissionHelper.openAppSettings(context)
                         }
                     },
                     modifier = Modifier.widthIn(max = 680.dp)
                 )
 
-                // Main Focal HUD Projection Area
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -296,7 +364,6 @@ private fun EvaSmartGlassesScreen(
                         .padding(horizontal = 12.dp),
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Upper AI Projection Readout (hidden only in Teleprompt to keep eye-line unobstructed)
                     if (uiState.activeMode != HudMode.TELEPROMPT) {
                         EvaAiProjectionCard(
                             aiState = uiState.aiState,
@@ -310,7 +377,6 @@ private fun EvaSmartGlassesScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                     }
 
-                    // Active Mode HUD Layer
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -319,12 +385,15 @@ private fun EvaSmartGlassesScreen(
                     ) {
                         when (uiState.activeMode) {
                             HudMode.VISION -> VisionModeOverlay(
-                                hasCameraPermission = hasCameraPermission,
+                                cameraPermissionStatus = uiState.permissions.camera,
+                                cameraSensorState = uiState.cameraSensorState,
                                 hasBoundingBox = uiState.lastResponse?.boundingBox != null,
                                 autoScanEnabled = uiState.autoVisionScan,
                                 onRequestCameraPermission = {
+                                    askedPermissions = (askedPermissions + Manifest.permission.CAMERA).distinct()
                                     permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
                                 },
+                                onOpenAppSettings = { PermissionHelper.openAppSettings(context) },
                                 onScanScene = viewModel::scanCurrentScene,
                                 onToggleAutoScan = viewModel::toggleAutoVisionScan,
                                 onQuickPrompt = { prompt -> viewModel.submitEvaCommand(prompt, forceCaptureCamera = true) },
@@ -352,10 +421,15 @@ private fun EvaSmartGlassesScreen(
                                 onSelectTargetLanguage = viewModel::setTranslateTarget,
                                 onScanCameraText = viewModel::translateCameraText,
                                 onTriggerVoiceTranslate = {
-                                    if (hasAudioPermission) {
-                                        speechManager.startDirectCommandCapture()
-                                    } else {
-                                        permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                    when (uiState.permissions.microphone) {
+                                        PermissionGrantStatus.GRANTED ->
+                                            speechManager.startDirectCommandCapture()
+                                        PermissionGrantStatus.DENIED -> {
+                                            askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
+                                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                        }
+                                        PermissionGrantStatus.PERMANENTLY_DENIED ->
+                                            PermissionHelper.openAppSettings(context)
                                     }
                                 }
                             )
@@ -380,22 +454,35 @@ private fun EvaSmartGlassesScreen(
                                 weather = uiState.weatherState,
                                 isWeatherLoading = uiState.isWeatherLoading,
                                 weatherError = uiState.weatherError,
+                                weatherNeedsLocationPermission = uiState.weatherNeedsLocationPermission,
+                                locationPermissionStatus = uiState.permissions.location,
+                                micPermissionStatus = uiState.permissions.microphone,
                                 tasks = tasks,
                                 recordings = recordings,
                                 isRecording = isRecording,
                                 recordingSeconds = recordingSeconds,
                                 recordingAmplitude = recordingAmplitude,
                                 playingPath = playingPath,
+                                onRequestLocationPermission = {
+                                    askedPermissions = (askedPermissions + Manifest.permission.ACCESS_COARSE_LOCATION).distinct()
+                                    permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION))
+                                },
+                                onRequestMicPermission = {
+                                    askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
+                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                },
+                                onOpenAppSettings = { PermissionHelper.openAppSettings(context) },
                                 onRefreshWeather = viewModel::refreshWeather,
                                 onNavigate = viewModel::triggerNavigation,
                                 onAddTask = viewModel::addTask,
                                 onToggleTask = viewModel::toggleTask,
                                 onDeleteTask = viewModel::deleteTask,
                                 onStartRecording = {
-                                    if (hasAudioPermission) {
+                                    if (uiState.permissions.hasMicrophone) {
                                         speechManager.pauseTemporarily()
                                         recorderManager.startRecording()
                                     } else {
+                                        askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
                                         permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                                     }
                                 },
@@ -416,18 +503,23 @@ private fun EvaSmartGlassesScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Universal Voice / Text Command Bar
                     EvaCommandBar(
                         partialSpeech = partialSpeech,
                         isListeningDirect = speechState == SpeechListeningState.DIRECT_COMMAND ||
                             speechState == SpeechListeningState.WAKE_ARMED,
                         onTapVoiceOrb = {
-                            if (hasAudioPermission) {
-                                ttsManager.stop()
-                                viewModel.onWakeWordDetected()
-                                speechManager.startDirectCommandCapture()
-                            } else {
-                                permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                            when (uiState.permissions.microphone) {
+                                PermissionGrantStatus.GRANTED -> {
+                                    ttsManager.stop()
+                                    viewModel.onWakeWordDetected()
+                                    speechManager.startDirectCommandCapture()
+                                }
+                                PermissionGrantStatus.DENIED -> {
+                                    askedPermissions = (askedPermissions + Manifest.permission.RECORD_AUDIO).distinct()
+                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                }
+                                PermissionGrantStatus.PERMANENTLY_DENIED ->
+                                    PermissionHelper.openAppSettings(context)
                             }
                         },
                         onSubmitTextCommand = { cmd -> viewModel.submitEvaCommand(cmd) }

@@ -1,14 +1,18 @@
 package com.example.hardware
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
-import android.util.Log
+import androidx.core.content.ContextCompat
+import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,8 +24,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private const val TAG = "AudioRecorderMgr"
-
 data class FinishedRecording(
     val label: String,
     val filePath: String,
@@ -30,6 +32,7 @@ data class FinishedRecording(
 
 /**
  * Local voice memo recorder and playback manager writing strictly to app-private filesDir.
+ * Guards against permission revocation, short (<500ms) stop failures, and corrupt 0-byte files.
  */
 class AudioRecorderManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -55,6 +58,15 @@ class AudioRecorderManager(private val context: Context) {
 
     fun startRecording(labelHint: String = ""): Result<String> {
         if (_isRecording.value) return Result.success(currentLabel)
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            EvaLogger.warn("AUDIO", "record_blocked_no_permission")
+            return Result.failure(SecurityException("Microphone permission is required to record audio."))
+        }
+
         stopPlayback()
 
         return runCatching {
@@ -88,6 +100,7 @@ class AudioRecorderManager(private val context: Context) {
             startedAtMs = System.currentTimeMillis()
             _elapsedSeconds.value = 0
             _isRecording.value = true
+            EvaLogger.info("AUDIO", "recording_started")
 
             timerJob?.cancel()
             timerJob = scope.launch {
@@ -101,26 +114,37 @@ class AudioRecorderManager(private val context: Context) {
             }
             currentLabel
         }.onFailure { e ->
-            Log.e(TAG, "Failed to start recording", e)
+            EvaLogger.error("AUDIO", "recording_start_failed", throwable = e)
+            runCatching { currentFile?.delete() }
+            currentFile = null
             cleanupRecorder()
         }
     }
 
     fun stopRecording(): FinishedRecording? {
         if (!_isRecording.value) return null
-        val duration = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(1)
+        val elapsedMs = System.currentTimeMillis() - startedAtMs
+        val duration = (elapsedMs / 1000L).toInt().coerceAtLeast(1)
         val file = currentFile
         val label = currentLabel
+        var stopSucceeded = true
         try {
             recorder?.stop()
         } catch (e: Exception) {
-            Log.w(TAG, "Stop recording warning", e)
+            stopSucceeded = false
+            EvaLogger.warn("AUDIO", "recording_stop_exception", "elapsedMs" to elapsedMs, throwable = e)
         } finally {
             cleanupRecorder()
+            currentFile = null
         }
-        return if (file != null && file.exists()) {
+
+        val validFile = file != null && file.exists() && file.length() > 128L && (stopSucceeded || elapsedMs >= 600L)
+        return if (validFile) {
+            EvaLogger.info("AUDIO", "recording_saved", "durationSec" to duration, "bytes" to file.length())
             FinishedRecording(label = label, filePath = file.absolutePath, durationSec = duration)
         } else {
+            runCatching { file?.delete() }
+            EvaLogger.warn("AUDIO", "recording_discarded_empty", "elapsedMs" to elapsedMs)
             null
         }
     }
@@ -132,20 +156,28 @@ class AudioRecorderManager(private val context: Context) {
         }
         stopPlayback()
         val file = File(filePath)
-        if (!file.exists()) return
+        if (!file.exists() || file.length() == 0L) {
+            EvaLogger.warn("AUDIO", "playback_missing_file")
+            return
+        }
         runCatching {
             val mp = MediaPlayer().apply {
                 setDataSource(filePath)
-                prepare()
+                setOnErrorListener { _, what, extra ->
+                    EvaLogger.error("AUDIO", "mediaplayer_error", "what" to what, "extra" to extra)
+                    stopPlayback()
+                    true
+                }
                 setOnCompletionListener {
                     stopPlayback()
                 }
+                prepare()
                 start()
             }
             player = mp
             _playingPath.value = filePath
-        }.onFailure {
-            Log.e(TAG, "Playback error", it)
+        }.onFailure { err ->
+            EvaLogger.error("AUDIO", "playback_failed", throwable = err)
             stopPlayback()
         }
     }
@@ -169,6 +201,7 @@ class AudioRecorderManager(private val context: Context) {
     private fun cleanupRecorder() {
         timerJob?.cancel()
         timerJob = null
+        runCatching { recorder?.reset() }
         runCatching { recorder?.release() }
         recorder = null
         _isRecording.value = false
@@ -180,5 +213,6 @@ class AudioRecorderManager(private val context: Context) {
             stopRecording()
         }
         stopPlayback()
+        scope.cancel()
     }
 }
