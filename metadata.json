@@ -1,0 +1,6 @@
+{
+  "name": "Eva HUD",
+  "description": "Even G2-inspired monochrome neon-green AR Smart Glasses HUD powered by Gemini AI with live camera vision, Hey Eva wake-word voice commands, live translation, teleprompter, notes, and quick hub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
