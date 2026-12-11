@@ -1,5 +1,6 @@
 package com.example.ai
 
+import android.os.SystemClock
 import com.example.data.SecureApiKeyStore
 import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.CancellationException
@@ -10,9 +11,9 @@ import kotlinx.coroutines.withTimeout
 
 /**
  * Single AI brain for Eva Smart Glasses powered exclusively by the Gemini Developer REST API.
- * - Verifies available models once via ListModels and falls back automatically.
- * - Uses gemini-2.5-flash (fallback gemini-2.5-flash-lite) for vision + voice Q&A.
- * - Uses gemini-2.5-flash-preview-tts for natural female speech synthesis.
+ * - Primary model: gemini-2.5-flash, auto-fallback to gemini-2.5-flash-lite on 404/400.
+ * - Calls ListModels once if both fail and selects the first available gemini flash model supporting generateContent.
+ * - Returns full call outcome (response, modelUsed, latencyMs) so HUD & Test AI can display exact diagnostics.
  */
 class EvaAiRepository(
     private val apiKeyStore: SecureApiKeyStore,
@@ -24,27 +25,71 @@ class EvaAiRepository(
     private var cachedKeyFingerprint: Int? = null
 
     @Volatile
-    private var resolvedModels: ResolvedModels = ResolvedModels()
+    private var discoveredFlashModel: String? = null
 
-    suspend fun verifyApiKeyAndResolveModels(apiKeyOverride: String? = null): Result<ResolvedModels> {
+    @Volatile
+    private var listModelsAttemptedForKey: Boolean = false
+
+    /**
+     * Tests the pasted API key once with a tiny generateContent request:
+     * gemini-2.5-flash -> fallback gemini-2.5-flash-lite on 404/400 -> ListModels once if both fail.
+     */
+    suspend fun testApiKeyWithTinyRequest(apiKeyOverride: String? = null): Result<String> {
         val apiKey = (apiKeyOverride ?: apiKeyStore.getApiKey())?.trim().orEmpty()
         if (apiKey.isEmpty()) {
             return Result.failure(EvaMissingApiKeyException())
         }
+
+        resetDiscoveryIfKeyChanged(apiKey)
+
+        val candidates = listOf(
+            EvaModels.PRIMARY_VISION_MODEL,
+            EvaModels.FALLBACK_VISION_MODEL
+        )
+        var lastError: Throwable? = null
+
+        for (model in candidates) {
+            try {
+                withTimeout(TEST_TIMEOUT_MS) {
+                    apiClient.testGenerateContent(apiKey, model)
+                }
+                EvaLogger.info("AI", "api_key_tiny_test_ok", "model" to model)
+                return Result.success(model)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                lastError = err
+                if (EvaAiErrorClassifier.isKeyOrAuthError(err)) {
+                    return Result.failure(err)
+                }
+                if (err !is EvaModelUnavailableException) {
+                    return Result.failure(err)
+                }
+            }
+        }
+
+        // Both primary and lite returned 404/400 -> call ListModels once
+        val discovered = discoverFlashModelOnce(apiKey)
+            ?: return Result.failure(lastError ?: EvaModelUnavailableException(404, EvaModels.PRIMARY_VISION_MODEL, "No gemini flash model found"))
+
         return runCatching {
-            resolveModelsForKey(apiKey, forceRefresh = true)
+            withTimeout(TEST_TIMEOUT_MS) {
+                apiClient.testGenerateContent(apiKey, discovered)
+            }
+            discovered
         }
     }
 
     suspend fun analyzeAutoScan(
         jpegBytes: ByteArray,
         language: EvaLanguage,
-        lastSpokenSentence: String?
-    ): Result<EvaAiResponse> {
+        lastSpokenSentence: String?,
+        isManualTest: Boolean = false
+    ): Result<EvaVisionCallOutcome> {
         val prompt = buildString {
             append("Auto-scan camera frame. ")
             append(language.promptHint)
-            if (!lastSpokenSentence.isNullOrBlank()) {
+            if (!isManualTest && !lastSpokenSentence.isNullOrBlank()) {
                 append(" Previously you already told the wearer: \"")
                 append(lastSpokenSentence.take(120))
                 append("\". Only mention something new or a safety hazard; if nothing meaningful changed, keep speech very brief or empty.")
@@ -54,7 +99,7 @@ class EvaAiRepository(
             userPrompt = prompt,
             jpegBytes = jpegBytes,
             history = emptyList(),
-            tag = "auto_scan"
+            tag = if (isManualTest) "test_ai" else "auto_scan"
         )
     }
 
@@ -63,7 +108,7 @@ class EvaAiRepository(
         jpegBytes: ByteArray?,
         language: EvaLanguage,
         history: List<ConversationTurn>
-    ): Result<EvaAiResponse> {
+    ): Result<EvaVisionCallOutcome> {
         val cleanQuestion = question.trim()
         val prompt = buildString {
             append("Wearer asked: \"")
@@ -90,9 +135,7 @@ class EvaAiRepository(
         if (apiKey.isEmpty()) {
             return Result.failure(EvaMissingApiKeyException())
         }
-        val models = resolveModelsIfNeeded(apiKey)
-        val ttsModel = models.ttsModel
-            ?: return Result.failure(EvaModelUnavailableException(EvaModels.TTS_MODEL, "Gemini TTS model unavailable"))
+        val ttsModel = EvaModels.TTS_MODEL
 
         return runCatching {
             withTimeout(TTS_TIMEOUT_MS) {
@@ -129,147 +172,196 @@ class EvaAiRepository(
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
         tag: String
-    ): Result<EvaAiResponse> {
+    ): Result<EvaVisionCallOutcome> {
         val apiKey = apiKeyStore.getApiKey()?.trim().orEmpty()
         if (apiKey.isEmpty()) {
             return Result.failure(EvaMissingApiKeyException())
         }
 
-        val models = resolveModelsIfNeeded(apiKey)
-        val candidates = listOfNotNull(models.visionPrimary, models.visionFallback).distinct()
-        var lastError: Throwable? = null
+        resetDiscoveryIfKeyChanged(apiKey)
 
-        for (modelName in candidates) {
-            var attempt = 0
-            while (attempt < MAX_ATTEMPTS_PER_MODEL) {
-                attempt++
-                try {
-                    val raw = withTimeout(VISION_TIMEOUT_MS) {
-                        apiClient.generateVisionJson(
-                            apiKey = apiKey,
-                            modelName = modelName,
-                            systemPrompt = EVA_SYSTEM_PROMPT,
-                            userPrompt = userPrompt,
-                            jpegBytes = jpegBytes,
-                            history = history,
-                            temperature = 0.3
-                        )
-                    }
-                    val parsed = EvaResponseParser.parseResponse(raw)
-                    EvaLogger.info(
-                        "AI",
-                        "vision_ok",
-                        "tag" to tag,
-                        "model" to modelName,
-                        "objects" to parsed.objects.size,
-                        "safety" to (parsed.safetyAlert != null)
-                    )
-                    return Result.success(parsed)
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (err: Throwable) {
-                    lastError = err
-                    EvaLogger.warn(
-                        "AI",
-                        "vision_attempt_failed",
-                        "tag" to tag,
-                        "model" to modelName,
-                        "attempt" to attempt,
-                        throwable = err
-                    )
-                    if (EvaAiErrorClassifier.isKeyOrAuthError(err)) {
-                        return Result.failure(err)
-                    }
-                    if (err is EvaModelUnavailableException) {
-                        // Switch immediately to fallback model
-                        break
-                    }
-                    val shouldRetry = attempt < MAX_ATTEMPTS_PER_MODEL &&
-                        (EvaAiErrorClassifier.isTransientFailure(err) || err is EvaInvalidResponseException)
-                    if (shouldRetry) {
-                        delay(RETRY_BACKOFF_MS * attempt)
-                    } else {
-                        break
-                    }
+        val initialModels = buildList {
+            discoveredFlashModel?.let { add(it) }
+            add(EvaModels.PRIMARY_VISION_MODEL)
+            add(EvaModels.FALLBACK_VISION_MODEL)
+        }.distinct()
+
+        var lastError: Throwable? = null
+        var sawOnlyModelUnavailable = true
+
+        for (modelName in initialModels) {
+            val outcome = attemptModel(
+                apiKey = apiKey,
+                modelName = modelName,
+                userPrompt = userPrompt,
+                jpegBytes = jpegBytes,
+                history = history,
+                tag = tag
+            )
+            outcome.onSuccess { return Result.success(it) }
+            val err = outcome.exceptionOrNull()!!
+            lastError = err
+
+            if (EvaAiErrorClassifier.isKeyOrAuthError(err)) {
+                return Result.failure(err)
+            }
+            if (err !is EvaModelUnavailableException) {
+                sawOnlyModelUnavailable = false
+                // For non-404/400 errors (timeout, 429, 500, offline, bad JSON), report directly
+                if (!EvaAiErrorClassifier.isTransientFailure(err)) {
+                    return Result.failure(err)
                 }
+            }
+        }
+
+        // If both gemini-2.5-flash and gemini-2.5-flash-lite failed with 404/400, call ListModels once
+        if (sawOnlyModelUnavailable && !listModelsAttemptedForKey) {
+            val fallbackFromList = discoverFlashModelOnce(apiKey)
+            if (fallbackFromList != null && fallbackFromList !in initialModels) {
+                val outcome = attemptModel(
+                    apiKey = apiKey,
+                    modelName = fallbackFromList,
+                    userPrompt = userPrompt,
+                    jpegBytes = jpegBytes,
+                    history = history,
+                    tag = "${tag}_listed"
+                )
+                if (outcome.isSuccess) return outcome
+                lastError = outcome.exceptionOrNull() ?: lastError
             }
         }
 
         return Result.failure(lastError ?: IllegalStateException("Gemini vision request failed."))
     }
 
-    private suspend fun resolveModelsIfNeeded(apiKey: String): ResolvedModels {
-        val fingerprint = apiKey.hashCode()
-        if (cachedKeyFingerprint == fingerprint && resolvedModels.verifiedWithListModels) {
-            return resolvedModels
+    private suspend fun attemptModel(
+        apiKey: String,
+        modelName: String,
+        userPrompt: String,
+        jpegBytes: ByteArray?,
+        history: List<ConversationTurn>,
+        tag: String
+    ): Result<EvaVisionCallOutcome> {
+        var attempt = 0
+        var lastError: Throwable? = null
+
+        while (attempt < MAX_ATTEMPTS_PER_MODEL) {
+            attempt++
+            val startMs = SystemClock.elapsedRealtime()
+            try {
+                val raw = withTimeout(VISION_TIMEOUT_MS) {
+                    apiClient.generateVisionJson(
+                        apiKey = apiKey,
+                        modelName = modelName,
+                        systemPrompt = EVA_SYSTEM_PROMPT,
+                        userPrompt = userPrompt,
+                        jpegBytes = jpegBytes,
+                        history = history,
+                        temperature = 0.3
+                    )
+                }
+                val parsed = EvaResponseParser.parseResponse(raw)
+                val latency = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                EvaLogger.info(
+                    "AI",
+                    "vision_ok",
+                    "tag" to tag,
+                    "model" to modelName,
+                    "latencyMs" to latency,
+                    "objects" to parsed.objects.size,
+                    "safety" to (parsed.safetyAlert != null)
+                )
+                return Result.success(
+                    EvaVisionCallOutcome(
+                        response = parsed,
+                        modelUsed = modelName,
+                        latencyMs = latency,
+                        rawText = raw
+                    )
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                lastError = err
+                val latency = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                EvaLogger.warn(
+                    "AI",
+                    "vision_attempt_failed",
+                    "tag" to tag,
+                    "model" to modelName,
+                    "attempt" to attempt,
+                    "latencyMs" to latency,
+                    throwable = err
+                )
+                if (EvaAiErrorClassifier.isKeyOrAuthError(err) || err is EvaModelUnavailableException) {
+                    return Result.failure(err)
+                }
+                val shouldRetry = attempt < MAX_ATTEMPTS_PER_MODEL &&
+                    EvaAiErrorClassifier.isTransientFailure(err)
+                if (shouldRetry) {
+                    delay(RETRY_BACKOFF_MS * attempt)
+                } else {
+                    break
+                }
+            }
         }
-        return runCatching {
-            resolveModelsForKey(apiKey, forceRefresh = false)
-        }.getOrElse { err ->
-            if (err is EvaApiKeyRejectedException) throw err
-            EvaLogger.warn("AI", "list_models_fallback_defaults", throwable = err)
-            resolvedModels
+        return Result.failure(lastError ?: IllegalStateException("Attempt failed for $modelName"))
+    }
+
+    private fun resetDiscoveryIfKeyChanged(apiKey: String) {
+        val fp = apiKey.hashCode()
+        if (cachedKeyFingerprint != fp) {
+            cachedKeyFingerprint = fp
+            discoveredFlashModel = null
+            listModelsAttemptedForKey = false
         }
     }
 
-    private suspend fun resolveModelsForKey(apiKey: String, forceRefresh: Boolean): ResolvedModels {
-        val fingerprint = apiKey.hashCode()
+    private suspend fun discoverFlashModelOnce(apiKey: String): String? {
         return modelResolveMutex.withLock {
-            if (!forceRefresh && cachedKeyFingerprint == fingerprint && resolvedModels.verifiedWithListModels) {
-                return@withLock resolvedModels
+            if (listModelsAttemptedForKey) {
+                return@withLock discoveredFlashModel
             }
-            val available = withTimeout(LIST_MODELS_TIMEOUT_MS) {
-                apiClient.listAvailableModels(apiKey)
-            }
-            val selected = selectBestModels(available)
-            cachedKeyFingerprint = fingerprint
-            resolvedModels = selected
-            EvaLogger.info(
-                "AI",
-                "models_resolved",
-                "primary" to selected.visionPrimary,
-                "fallback" to selected.visionFallback,
-                "tts" to selected.ttsModel,
-                "listedCount" to available.size
-            )
-            selected
+            listModelsAttemptedForKey = true
+            val models = runCatching {
+                withTimeout(LIST_MODELS_TIMEOUT_MS) {
+                    apiClient.listAvailableModels(apiKey)
+                }
+            }.onFailure { err ->
+                EvaLogger.warn("AI", "list_models_failed", throwable = err)
+            }.getOrNull() ?: return@withLock null
+
+            val picked = pickFirstAvailableGeminiFlash(models)
+            discoveredFlashModel = picked
+            EvaLogger.info("AI", "list_models_picked", "picked" to picked, "count" to models.size)
+            picked
         }
     }
 
-    internal fun selectBestModels(available: Set<String>): ResolvedModels {
-        if (available.isEmpty()) {
-            return ResolvedModels(verifiedWithListModels = true)
+    internal fun pickFirstAvailableGeminiFlash(models: List<ListedGeminiModel>): String? {
+        val eligible = models.filter { model ->
+            val lower = model.name.lowercase()
+            val supportsGenerate = model.supportedMethods.isEmpty() ||
+                "generateContent" in model.supportedMethods
+            supportsGenerate &&
+                lower.contains("gemini") &&
+                lower.contains("flash") &&
+                !lower.contains("tts") &&
+                !lower.contains("embedding") &&
+                !lower.contains("image") &&
+                !lower.contains("audio")
         }
-        val visionCandidates = listOf(
-            EvaModels.PRIMARY_VISION_MODEL,
-            EvaModels.FALLBACK_VISION_MODEL,
-            "gemini-2.0-flash"
-        )
-        val matchedVision = visionCandidates.filter { it in available }
-        val primary = matchedVision.firstOrNull()
-            ?: available.firstOrNull { it.contains("flash") && !it.contains("tts") && !it.contains("embedding") }
-            ?: EvaModels.PRIMARY_VISION_MODEL
-        val fallback = matchedVision.drop(1).firstOrNull()
-            ?: EvaModels.FALLBACK_VISION_MODEL.takeIf { it != primary }
-
-        val tts = when {
-            EvaModels.TTS_MODEL in available -> EvaModels.TTS_MODEL
-            else -> available.firstOrNull { it.contains("tts") }
-        }
-
-        return ResolvedModels(
-            visionPrimary = primary,
-            visionFallback = fallback,
-            ttsModel = tts,
-            verifiedWithListModels = true
-        )
+        return eligible.firstOrNull { it.name == EvaModels.PRIMARY_VISION_MODEL }?.name
+            ?: eligible.firstOrNull { it.name == EvaModels.FALLBACK_VISION_MODEL }?.name
+            ?: eligible.firstOrNull()?.name
     }
 
     companion object {
         const val MAX_CONVERSATION_TURNS = 5
         private const val MAX_ATTEMPTS_PER_MODEL = 2
-        private const val RETRY_BACKOFF_MS = 700L
+        private const val RETRY_BACKOFF_MS = 600L
         private const val VISION_TIMEOUT_MS = 18_000L
+        private const val TEST_TIMEOUT_MS = 10_000L
         private const val TTS_TIMEOUT_MS = 12_000L
         private const val LIST_MODELS_TIMEOUT_MS = 10_000L
 

@@ -14,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -48,6 +50,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -89,6 +92,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ai.DetectedObject
+import com.example.ai.EvaDebugMetrics
 import com.example.ai.EvaLanguage
 import com.example.ai.EvaScanStatus
 import com.example.ai.ScanSpeed
@@ -111,10 +115,10 @@ import kotlin.math.roundToInt
 /**
  * Minimal smart-glasses AR HUD overlay:
  * - Full-screen gesture surface: Tap = Ask, Long-press = Pause/Resume, Swipe-up = Settings
- * - Thin neon-green (#00FF66) rounded bounding boxes + short labels mapped with exact FILL_CENTER crop math
- * - Tiny status dot + pulsing mic indicator when listening
- * - Single high-contrast bottom caption line (max 2 lines)
- * - No tabs, no menus, no extra chrome
+ * - Top debug telemetry line: status, model used, latency, object count
+ * - Top-right status dot (long-press triggers "Test AI" one-shot diagnostic scan)
+ * - Thin neon-green (#00FF66) rounded bounding boxes + short labels mapped with FILL_CENTER math
+ * - Bottom high-contrast caption bar
  */
 @Composable
 fun EvaGlassesHudScreen(
@@ -122,6 +126,8 @@ fun EvaGlassesHudScreen(
     frameHolder: CameraFrameHolder,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
+    onTestAiLongPress: () -> Unit,
+    onDismissTestAiReport: () -> Unit,
     onSwipeUpSettings: () -> Unit,
     onDismissSettings: () -> Unit,
     onSaveApiKey: (String) -> Unit,
@@ -138,7 +144,6 @@ fun EvaGlassesHudScreen(
             .fillMaxSize()
             .background(GlassesBlack)
     ) {
-        // 1. Live full-screen rear camera background
         if (uiState.hasApiKey) {
             CameraBackgroundLayer(
                 cameraGranted = uiState.permissions.cameraGranted,
@@ -147,7 +152,6 @@ fun EvaGlassesHudScreen(
             )
         }
 
-        // 2. First-run API key paste screen
         if (!uiState.hasApiKey) {
             FirstRunApiKeyScreen(
                 errorText = uiState.apiKeyError,
@@ -157,7 +161,6 @@ fun EvaGlassesHudScreen(
             return@Box
         }
 
-        // 3. Camera/Mic permission rationale overlay (if Camera not yet granted)
         if (!uiState.permissions.cameraGranted) {
             PermissionRationaleOverlay(
                 onRequestPermissions = onRequestPermissions,
@@ -166,7 +169,6 @@ fun EvaGlassesHudScreen(
             return@Box
         }
 
-        // 4. Full-screen gesture layer: Tap = Ask, Long-press = Pause/Resume, Swipe-up = Settings
         var cumulativeVerticalDrag by remember { mutableFloatStateOf(0f) }
         var swipeTriggered by remember { mutableStateOf(false) }
 
@@ -204,7 +206,6 @@ fun EvaGlassesHudScreen(
                     )
                 }
         ) {
-            // 5. Smoothly animated neon-green object bounding boxes with exact FILL_CENTER projection
             BoundingBoxesOverlay(
                 objects = uiState.detectedObjects,
                 frameWidth = uiState.frameWidth,
@@ -212,17 +213,27 @@ fun EvaGlassesHudScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // 6. Top-right tiny status dot + small mic pulse when listening
+            // Small top debug line: last request status • model used • latency • object count
+            TopDebugTelemetryLine(
+                metrics = uiState.debugMetrics,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(top = 12.dp, start = 14.dp, end = 96.dp)
+            )
+
+            // Top-right status dot (long-press triggers "Test AI") + small mic pulse
             TopMinimalIndicators(
                 status = uiState.status,
                 isListening = uiState.isListening,
+                onTestAiLongPress = onTestAiLongPress,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
-                    .padding(top = 14.dp, end = 16.dp)
+                    .padding(top = 10.dp, end = 12.dp)
             )
 
-            // 7. Slim safety hazard banner ONLY when a real hazard is detected
+            // Safety hazard banner when present
             AnimatedVisibility(
                 visible = !uiState.safetyAlert.isNullOrBlank(),
                 enter = fadeIn(tween(150)),
@@ -230,7 +241,7 @@ fun EvaGlassesHudScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 16.dp, start = 16.dp, end = 64.dp)
+                    .padding(top = 48.dp, start = 16.dp, end = 16.dp)
             ) {
                 val alertText = uiState.safetyAlert.orEmpty()
                 val alertCd = stringResource(R.string.cd_safety_alert)
@@ -264,15 +275,27 @@ fun EvaGlassesHudScreen(
                 }
             }
 
-            // 8. Bottom single high-contrast caption line (max 2 lines)
+            // Full result / error report card when "Test AI" is triggered
+            if (!uiState.testAiReport.isNullOrBlank()) {
+                TestAiReportCard(
+                    report = uiState.testAiReport,
+                    onDismiss = onDismissTestAiReport,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 20.dp)
+                )
+            }
+
+            // Bottom high-contrast caption line (partial transcript never blocks auto-scan captions)
             val displayCaption = when {
                 uiState.isListening && uiState.partialTranscript.isNotBlank() -> uiState.partialTranscript
+                uiState.caption.isNotBlank() -> uiState.caption
                 uiState.isListening -> when (uiState.settings.language) {
                     EvaLanguage.ENGLISH -> "Listening…"
                     EvaLanguage.HINDI -> "सुन रही हूँ…"
                     EvaLanguage.HINGLISH -> "Sun rahi hoon…"
                 }
-                else -> uiState.caption
+                else -> ""
             }
 
             AnimatedVisibility(
@@ -284,18 +307,27 @@ fun EvaGlassesHudScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 18.dp, vertical = 22.dp)
             ) {
+                val isErrorCaption = uiState.status == EvaScanStatus.ERROR || uiState.status == EvaScanStatus.OFFLINE
                 Box(
                     modifier = Modifier
                         .widthIn(max = 600.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(GlassesBacking)
-                        .border(1.dp, EvaBorderSubtle, RoundedCornerShape(14.dp))
+                        .border(
+                            1.dp,
+                            if (isErrorCaption) EvaSafetyRed else EvaBorderSubtle,
+                            RoundedCornerShape(14.dp)
+                        )
                         .padding(horizontal = 18.dp, vertical = 12.dp)
                         .testTag("bottom_caption_bar")
                 ) {
                     Text(
                         text = displayCaption,
-                        color = if (uiState.isListening) EvaNeonGreen else EvaTextPrimary,
+                        color = when {
+                            uiState.isListening && uiState.partialTranscript.isNotBlank() -> EvaNeonGreen
+                            isErrorCaption -> EvaSafetyRed
+                            else -> EvaTextPrimary
+                        },
                         style = MaterialTheme.typography.bodyLarge.copy(
                             fontSize = 19.sp,
                             lineHeight = 25.sp,
@@ -310,7 +342,6 @@ fun EvaGlassesHudScreen(
             }
         }
 
-        // 9. Swipe-up minimal settings sheet
         if (uiState.isSettingsSheetOpen) {
             EvaSettingsBottomSheet(
                 uiState = uiState,
@@ -323,6 +354,89 @@ fun EvaGlassesHudScreen(
                 onWakeWordToggle = onWakeWordToggle
             )
         }
+    }
+}
+
+@Composable
+private fun TopDebugTelemetryLine(
+    metrics: EvaDebugMetrics,
+    modifier: Modifier = Modifier
+) {
+    val lineColor = when {
+        metrics.lastStatus.startsWith("OK") -> EvaNeonGreen
+        metrics.lastStatus.startsWith("ERR") ||
+            metrics.lastStatus == "BAD JSON" ||
+            metrics.lastStatus == "OFFLINE" ||
+            metrics.lastStatus == "TIMEOUT" -> EvaSafetyRed
+        else -> EvaTextSecondary
+    }
+    val summary = "${metrics.lastStatus} • ${metrics.modelUsed} • ${metrics.latencyMs}ms • ${metrics.objectCount} obj"
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(GlassesBacking)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .testTag("top_debug_line")
+    ) {
+        Text(
+            text = summary,
+            color = lineColor,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun TestAiReportCard(
+    report: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier
+            .widthIn(max = 480.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xEB070C09))
+            .border(1.5.dp, EvaNeonGreen, RoundedCornerShape(14.dp))
+            .padding(14.dp)
+            .testTag("test_ai_report_card")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = "Test AI",
+                color = EvaNeonGreen,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Close Test AI",
+                    tint = EvaTextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Text(
+            text = report,
+            color = EvaTextPrimary,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontSize = 13.sp,
+                lineHeight = 18.sp
+            )
+        )
     }
 }
 
@@ -390,11 +504,10 @@ private fun AnimatedObjectBox(
         )
     }
 
-    // Short label directly above the bounding box (clamped inside the top edge)
     val density = LocalDensity.current
     val labelHeightPx = with(density) { 28.dp.toPx() }
     val labelTopPx = (top - labelHeightPx - with(density) { 4.dp.toPx() }).coerceAtLeast(
-        with(density) { 10.dp.toPx() }
+        with(density) { 44.dp.toPx() }
     )
     val labelLeftPx = left.coerceIn(
         with(density) { 8.dp.toPx() },
@@ -426,6 +539,7 @@ private fun AnimatedObjectBox(
 private fun TopMinimalIndicators(
     status: EvaScanStatus,
     isListening: Boolean,
+    onTestAiLongPress: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val dotColor = when (status) {
@@ -446,7 +560,7 @@ private fun TopMinimalIndicators(
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
     ) {
         if (isListening) {
@@ -480,14 +594,36 @@ private fun TopMinimalIndicators(
             }
         }
 
-        Box(
+        // Long-press on status dot (or tap "Test AI") triggers one-shot AI diagnostic scan
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier
-                .size(10.dp)
-                .clip(CircleShape)
-                .background(dotColor)
+                .clip(RoundedCornerShape(14.dp))
+                .background(GlassesBacking)
+                .border(1.dp, EvaBorderSubtle, RoundedCornerShape(14.dp))
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onLongPress = { onTestAiLongPress() }
+                    )
+                }
+                .clickable(onClick = onTestAiLongPress)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
                 .testTag("status_dot")
-                .semantics { contentDescription = "$statusCd: ${status.name}" }
-        )
+                .semantics { contentDescription = "$statusCd: ${status.name}. Hold for Test AI" }
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(
+                text = "Test AI",
+                color = EvaTextSecondary,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp)
+            )
+        }
     }
 }
 
@@ -695,7 +831,6 @@ private fun EvaSettingsBottomSheet(
                 style = MaterialTheme.typography.titleLarge
             )
 
-            // 1. Language
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.settings_language_section),
@@ -729,7 +864,6 @@ private fun EvaSettingsBottomSheet(
                 }
             }
 
-            // 2. Auto-scan speed
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.settings_scan_speed_section),
@@ -763,7 +897,6 @@ private fun EvaSettingsBottomSheet(
                 }
             }
 
-            // 3. Voice On/Off
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -785,7 +918,6 @@ private fun EvaSettingsBottomSheet(
                 )
             }
 
-            // 4. Optional "Hey Eva" wake-word toggle
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -807,7 +939,6 @@ private fun EvaSettingsBottomSheet(
                 )
             }
 
-            // 5. Gemini API Key update/clear
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.settings_api_key_section) +

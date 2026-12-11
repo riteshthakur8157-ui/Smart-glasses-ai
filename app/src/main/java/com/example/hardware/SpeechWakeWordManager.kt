@@ -54,6 +54,16 @@ class SpeechWakeWordManager(
         }
     }
 
+    private val pushToTalkWatchdogRunnable = Runnable {
+        if (!isDestroyed && isPushToTalkActive) {
+            EvaLogger.warn("SPEECH", "ptt_watchdog_reset")
+            isPushToTalkActive = false
+            _isListening.value = false
+            _partialTranscript.value = ""
+            runCatching { speechRecognizer?.cancel() }
+        }
+    }
+
     fun startPushToTalk(language: EvaLanguage) {
         if (isDestroyed) return
         currentLanguage = language
@@ -61,13 +71,17 @@ class SpeechWakeWordManager(
         mainHandler.post {
             if (isDestroyed) return@post
             mainHandler.removeCallbacks(restartStandbyRunnable)
+            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                isPushToTalkActive = false
+                _isListening.value = false
                 onVoiceError("Speech recognition unavailable on this device.")
                 return@post
             }
             onUserStartedTalking()
             isPushToTalkActive = true
             _partialTranscript.value = ""
+            mainHandler.postDelayed(pushToTalkWatchdogRunnable, 8_000L)
             startRecognizerInternal(localeTag = language.speechLocaleTag, forPushToTalk = true)
         }
     }
@@ -75,6 +89,7 @@ class SpeechWakeWordManager(
     fun cancelListening() {
         mainHandler.post {
             mainHandler.removeCallbacks(restartStandbyRunnable)
+            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
             isPushToTalkActive = false
             _isListening.value = false
             _partialTranscript.value = ""
@@ -125,6 +140,7 @@ class SpeechWakeWordManager(
         mainHandler.post {
             isAppForeground = foreground
             mainHandler.removeCallbacks(restartStandbyRunnable)
+            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
             if (!foreground) {
                 isPushToTalkActive = false
                 _isListening.value = false
@@ -140,6 +156,7 @@ class SpeechWakeWordManager(
         isDestroyed = true
         mainHandler.post {
             mainHandler.removeCallbacks(restartStandbyRunnable)
+            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
             isPushToTalkActive = false
             _isListening.value = false
             _partialTranscript.value = ""
@@ -236,6 +253,7 @@ class SpeechWakeWordManager(
         }
 
         override fun onResults(results: Bundle?) {
+            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
             val best = matches.firstOrNull()?.trim().orEmpty()
             val wasPtt = isPushToTalkActive
@@ -273,6 +291,7 @@ class SpeechWakeWordManager(
         }
 
         override fun onError(error: Int) {
+            mainHandler.removeCallbacks(pushToTalkWatchdogRunnable)
             val wasPtt = isPushToTalkActive
             _isListening.value = false
             _partialTranscript.value = ""
@@ -286,6 +305,7 @@ class SpeechWakeWordManager(
                 if (error != SpeechRecognizer.ERROR_NO_MATCH) {
                     triedLocaleFallback = true
                     EvaLogger.info("SPEECH", "fallback_to_en_in", "error" to error)
+                    mainHandler.postDelayed(pushToTalkWatchdogRunnable, 8_000L)
                     startRecognizerInternal(localeTag = "en-IN", forPushToTalk = true)
                     return
                 }

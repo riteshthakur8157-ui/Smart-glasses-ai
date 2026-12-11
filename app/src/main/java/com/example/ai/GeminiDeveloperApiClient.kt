@@ -6,16 +6,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
  * Pure REST client for the Gemini Developer API (generativelanguage.googleapis.com/v1beta).
- * Supports:
- * - ListModels discovery for automatic model verification and fallback
- * - Multimodal JSON vision/chat generation (gemini-2.5-flash / gemini-2.5-flash-lite)
- * - Gemini native TTS PCM synthesis (gemini-2.5-flash-preview-tts, 24 kHz 16-bit mono)
+ * - Uses canonical camelCase payload fields: systemInstruction, inlineData (mimeType, data), generationConfig
+ * - Supports ListModels with supportedGenerationMethods filtering
+ * - Supports tiny API-key validation call
+ * - Preserves exact HTTP status codes and messages for transparent diagnostics
  */
 class GeminiDeveloperApiClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
@@ -26,7 +25,7 @@ class GeminiDeveloperApiClient(
         const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     }
 
-    suspend fun listAvailableModels(apiKey: String): Set<String> = withContext(Dispatchers.IO) {
+    suspend fun listAvailableModels(apiKey: String): List<ListedGeminiModel> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) throw EvaMissingApiKeyException()
 
@@ -39,16 +38,65 @@ class GeminiDeveloperApiClient(
             modelLabel = "list_models"
         )
         val root = JSONObject(responseBody)
-        val modelsArray = root.optJSONArray("models") ?: return@withContext emptySet()
-        val names = LinkedHashSet<String>(modelsArray.length())
+        val modelsArray = root.optJSONArray("models") ?: return@withContext emptyList()
+        val models = ArrayList<ListedGeminiModel>(modelsArray.length())
         for (i in 0 until modelsArray.length()) {
             val item = modelsArray.optJSONObject(i) ?: continue
             val rawName = item.optString("name", "").trim()
-            if (rawName.isNotEmpty()) {
-                names.add(rawName.removePrefix("models/"))
+            if (rawName.isEmpty()) continue
+            val methodsArray = item.optJSONArray("supportedGenerationMethods")
+            val methods = HashSet<String>()
+            if (methodsArray != null) {
+                for (m in 0 until methodsArray.length()) {
+                    val methodName = methodsArray.optString(m, "").trim()
+                    if (methodName.isNotEmpty()) methods.add(methodName)
+                }
             }
+            models.add(
+                ListedGeminiModel(
+                    name = rawName.removePrefix("models/"),
+                    supportedMethods = methods
+                )
+            )
         }
-        names
+        models
+    }
+
+    suspend fun testGenerateContent(
+        apiKey: String,
+        modelName: String
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) throw EvaMissingApiKeyException()
+
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK.")))
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.0)
+                    put("maxOutputTokens", 8)
+                }
+            )
+        }
+
+        val endpoint = "$baseUrl/models/$modelName:generateContent"
+        val responseBody = executeHttp(
+            urlString = endpoint,
+            method = "POST",
+            apiKey = cleanKey,
+            bodyJson = payload.toString(),
+            modelLabel = modelName
+        )
+        extractTextCandidate(responseBody)
     }
 
     suspend fun generateVisionJson(
@@ -83,10 +131,6 @@ class GeminiDeveloperApiClient(
         extractTextCandidate(responseBody)
     }
 
-    /**
-     * Synthesizes natural female speech via Gemini TTS (`gemini-2.5-flash-preview-tts`).
-     * Returns raw 24 kHz, 16-bit signed little-endian mono PCM audio bytes.
-     */
     suspend fun synthesizeSpeechPcm(
         apiKey: String,
         modelName: String,
@@ -153,7 +197,6 @@ class GeminiDeveloperApiClient(
     ): JSONObject {
         val contents = JSONArray()
 
-        // Include recent voice Q&A exchanges for follow-ups like "और ये?"
         for (turn in history) {
             if (turn.userText.isNotBlank()) {
                 contents.put(
@@ -178,9 +221,9 @@ class GeminiDeveloperApiClient(
             val base64Image = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
             currentParts.put(
                 JSONObject().put(
-                    "inline_data",
+                    "inlineData",
                     JSONObject().apply {
-                        put("mime_type", "image/jpeg")
+                        put("mimeType", "image/jpeg")
                         put("data", base64Image)
                     }
                 )
@@ -197,7 +240,7 @@ class GeminiDeveloperApiClient(
 
         return JSONObject().apply {
             put(
-                "system_instruction",
+                "systemInstruction",
                 JSONObject().put(
                     "parts",
                     JSONArray().put(JSONObject().put("text", systemPrompt))
@@ -209,57 +252,7 @@ class GeminiDeveloperApiClient(
                 JSONObject().apply {
                     put("temperature", temperature)
                     put("responseMimeType", "application/json")
-                    put("responseSchema", buildEvaResponseSchema())
                 }
-            )
-        }
-    }
-
-    private fun buildEvaResponseSchema(): JSONObject {
-        val objectItemSchema = JSONObject().apply {
-            put("type", "OBJECT")
-            put(
-                "properties",
-                JSONObject().apply {
-                    put("label", JSONObject().put("type", "STRING"))
-                    put(
-                        "box_2d",
-                        JSONObject().apply {
-                            put("type", "ARRAY")
-                            put("items", JSONObject().put("type", "INTEGER"))
-                        }
-                    )
-                }
-            )
-            put("required", JSONArray().put("label").put("box_2d"))
-        }
-
-        return JSONObject().apply {
-            put("type", "OBJECT")
-            put(
-                "properties",
-                JSONObject().apply {
-                    put("speech", JSONObject().put("type", "STRING"))
-                    put("caption", JSONObject().put("type", "STRING"))
-                    put(
-                        "objects",
-                        JSONObject().apply {
-                            put("type", "ARRAY")
-                            put("items", objectItemSchema)
-                        }
-                    )
-                    put(
-                        "safety_alert",
-                        JSONObject().apply {
-                            put("type", "STRING")
-                            put("nullable", true)
-                        }
-                    )
-                }
-            )
-            put(
-                "required",
-                JSONArray().put("speech").put("caption").put("objects").put("safety_alert")
             )
         }
     }
@@ -310,24 +303,30 @@ class GeminiDeveloperApiClient(
             when (statusCode) {
                 401, 403 -> throw EvaApiKeyRejectedException(
                     httpCode = statusCode,
-                    message = "Gemini API key rejected (HTTP $statusCode): $apiMessage"
+                    message = apiMessage
                 )
                 400 -> {
                     val lower = apiMessage.lowercase()
                     if (lower.contains("api key") || lower.contains("api_key")) {
                         throw EvaApiKeyRejectedException(
                             httpCode = 400,
-                            message = "Invalid Gemini API key: $apiMessage"
+                            message = apiMessage
                         )
                     }
-                    throw IOException("Gemini API request error (HTTP 400): $apiMessage")
+                    // Allow fallback on 400 per model compatibility rules
+                    throw EvaModelUnavailableException(
+                        httpCode = 400,
+                        modelName = modelLabel,
+                        message = apiMessage
+                    )
                 }
                 404 -> throw EvaModelUnavailableException(
+                    httpCode = 404,
                     modelName = modelLabel,
-                    message = "Model '$modelLabel' is unavailable (HTTP 404): $apiMessage"
+                    message = apiMessage
                 )
-                429 -> throw EvaRateLimitException("Gemini API rate limit (HTTP 429): $apiMessage")
-                else -> throw IOException("Gemini API HTTP $statusCode: $apiMessage")
+                429 -> throw EvaRateLimitException("Quota khatam (429): $apiMessage")
+                else -> throw EvaHttpException(httpCode = statusCode, rawMessage = apiMessage)
             }
         } finally {
             connection.disconnect()
@@ -337,11 +336,11 @@ class GeminiDeveloperApiClient(
     internal fun extractTextCandidate(responseJson: String): String {
         val root = JSONObject(responseJson)
         val candidates = root.optJSONArray("candidates")
-            ?: throw EvaInvalidResponseException("Gemini response had no candidates.")
+            ?: throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = responseJson)
         val first = candidates.optJSONObject(0)
-            ?: throw EvaInvalidResponseException("Gemini candidates array was empty.")
+            ?: throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = responseJson)
         val parts = first.optJSONObject("content")?.optJSONArray("parts")
-            ?: throw EvaInvalidResponseException("Gemini candidate had no content parts.")
+            ?: throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = responseJson)
 
         val text = buildString {
             for (i in 0 until parts.length()) {
@@ -352,7 +351,7 @@ class GeminiDeveloperApiClient(
         }.trim()
 
         if (text.isEmpty()) {
-            throw EvaInvalidResponseException("Gemini response candidate text was empty.")
+            throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = responseJson)
         }
         return text
     }

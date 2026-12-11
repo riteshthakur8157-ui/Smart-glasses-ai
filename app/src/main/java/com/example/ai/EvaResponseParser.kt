@@ -1,16 +1,16 @@
 package com.example.ai
 
+import com.example.diagnostics.EvaLogger
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Parses Gemini's strict JSON response for Eva:
- * {
- *   "speech": "what you say aloud",
- *   "caption": "max 8 words shown on screen",
- *   "objects": [ {"label": "short name", "box_2d": [ymin, xmin, ymax, xmax]} ],
- *   "safety_alert": null or "short warning"
- * }
+ * Tolerant parser for Eva's Gemini JSON output:
+ * - Strips markdown ```json fences and surrounding text
+ * - Accepts "box_2d", "bounding_box", or "box"
+ * - Accepts coordinates in 0..1000 or 0..1 (numbers or numeric strings)
+ * - Never drops valid objects when another object in the array is malformed
+ * - Logs raw payload and throws EvaInvalidResponseException("JSON samajh nahi aaya") on failure
  */
 object EvaResponseParser {
 
@@ -19,45 +19,64 @@ object EvaResponseParser {
     private const val MAX_SPEECH_CHARS = 320
 
     fun parseResponse(rawText: String?): EvaAiResponse {
-        val trimmed = rawText?.trim().orEmpty()
-        if (trimmed.isEmpty()) {
-            throw EvaInvalidResponseException("Model returned an empty response.")
+        val raw = rawText?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            EvaLogger.error("AI", "json_parse_failed", "reason" to "empty_response")
+            throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = raw)
         }
 
-        // 1. Direct JSON parse
-        parseJsonObjectOrNull(trimmed)?.let { json ->
-            return buildFromJson(json, recovered = false)
+        val fenceStripped = stripMarkdownFences(raw)
+
+        // 1. Direct JSONObject parse
+        parseJsonObjectOrNull(fenceStripped)?.let { json ->
+            return buildFromJson(json, recovered = fenceStripped != raw, rawPayload = raw)
         }
 
-        // 2. Recover JSON wrapped in markdown fences or surrounding prose
-        extractBalancedJsonObject(trimmed)?.let { candidate ->
+        // 2. Balanced {...} inside surrounding prose
+        extractBalancedBlock(fenceStripped, '{', '}')?.let { candidate ->
             parseJsonObjectOrNull(candidate)?.let { json ->
-                return buildFromJson(json, recovered = true)
+                return buildFromJson(json, recovered = true, rawPayload = raw)
             }
         }
 
-        // 3. Reject clearly broken JSON fragments
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-            throw EvaInvalidResponseException("Malformed JSON payload from model.")
+        // 3. Direct or wrapped JSONArray of objects fallback
+        parseJsonArrayOrNull(fenceStripped)?.let { arr ->
+            return buildFromObjectArray(arr, rawPayload = raw)
+        }
+        extractBalancedBlock(fenceStripped, '[', ']')?.let { candidate ->
+            parseJsonArrayOrNull(candidate)?.let { arr ->
+                return buildFromObjectArray(arr, rawPayload = raw)
+            }
         }
 
-        // 4. Plain-text fallback salvage
-        val cleanedSpeech = sanitizeSpeech(trimmed)
-        if (cleanedSpeech.isEmpty()) {
-            throw EvaInvalidResponseException("Response contained no usable content.")
+        // 4. Malformed JSON or unparseable output -> log raw and fail clearly
+        EvaLogger.error("AI", "json_parse_failed", "raw" to raw.take(400))
+        throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = raw)
+    }
+
+    private fun buildFromObjectArray(array: JSONArray, rawPayload: String): EvaAiResponse {
+        val objects = parseObjects(array)
+        if (objects.isEmpty()) {
+            EvaLogger.error("AI", "json_parse_failed", "reason" to "empty_object_array", "raw" to rawPayload.take(400))
+            throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = rawPayload)
         }
+        val labelsSummary = objects.joinToString(", ") { it.label }
         return EvaAiResponse(
-            speech = cleanedSpeech,
-            caption = clampCaption(cleanedSpeech),
-            objects = emptyList(),
+            speech = "",
+            caption = clampCaption(labelsSummary),
+            objects = objects,
             safetyAlert = null,
             isRecoveredFallback = true
         )
     }
 
-    private fun buildFromJson(json: JSONObject, recovered: Boolean): EvaAiResponse {
-        val rawSpeech = json.optString("speech", "").trim()
-        val rawCaption = json.optString("caption", "").trim()
+    private fun buildFromJson(json: JSONObject, recovered: Boolean, rawPayload: String): EvaAiResponse {
+        val rawSpeech = json.optString("speech", "")
+            .ifBlank { json.optString("spoken_reply", "") }
+            .trim()
+        val rawCaption = json.optString("caption", "")
+            .ifBlank { json.optString("summary", "") }
+            .trim()
         val rawSafety = if (json.isNull("safety_alert")) {
             null
         } else {
@@ -65,7 +84,10 @@ object EvaResponseParser {
                 .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
         }
 
-        val objects = parseObjects(json.optJSONArray("objects"))
+        val objectsArray = json.optJSONArray("objects")
+            ?: json.optJSONArray("detections")
+            ?: json.optJSONArray("items")
+        val objects = parseObjects(objectsArray)
 
         val speech = sanitizeSpeech(
             rawSpeech.ifBlank { rawSafety.orEmpty() }
@@ -81,7 +103,8 @@ object EvaResponseParser {
         )
 
         if (speech.isBlank() && caption.isBlank() && objects.isEmpty() && rawSafety == null) {
-            throw EvaInvalidResponseException("Parsed JSON contained no speech, caption, or objects.")
+            EvaLogger.error("AI", "json_parse_failed", "reason" to "no_fields", "raw" to rawPayload.take(400))
+            throw EvaInvalidResponseException("JSON samajh nahi aaya", rawPayload = rawPayload)
         }
 
         return EvaAiResponse(
@@ -100,46 +123,58 @@ object EvaResponseParser {
 
         for (i in 0 until array.length()) {
             if (results.size >= MAX_OBJECTS) break
-            val item = array.optJSONObject(i) ?: continue
-            val rawLabel = item.optString("label", "").trim()
-                .replace(Regex("[\\r\\n\\t]+"), " ")
-                .replace(Regex("[`*_#\\[\\]{}]"), "")
-                .trim()
-                .take(28)
-            if (rawLabel.isEmpty()) continue
+            // Never drop other valid objects if one entry is malformed
+            val parsedItem = runCatching {
+                val item = array.optJSONObject(i) ?: return@runCatching null
+                val rawLabel = item.optString("label", "")
+                    .ifBlank { item.optString("name", "") }
+                    .ifBlank { item.optString("object_label", "") }
+                    .trim()
+                    .replace(Regex("[\\r\\n\\t]+"), " ")
+                    .replace(Regex("[`*_#\\[\\]{}]"), "")
+                    .trim()
+                    .take(28)
+                if (rawLabel.isEmpty()) return@runCatching null
 
-            val boxArray = item.optJSONArray("box_2d") ?: continue
-            if (boxArray.length() != 4) continue
-            val nums = ArrayList<Number>(4)
-            var valid = true
-            for (j in 0 until 4) {
-                val value = boxArray.optDouble(j, Double.NaN)
-                if (value.isNaN() || value.isInfinite()) {
-                    valid = false
-                    break
+                val boxArray = item.optJSONArray("box_2d")
+                    ?: item.optJSONArray("bounding_box")
+                    ?: item.optJSONArray("box")
+                    ?: return@runCatching null
+                if (boxArray.length() != 4) return@runCatching null
+
+                val nums = ArrayList<Number>(4)
+                for (j in 0 until 4) {
+                    val value = parseNumericCoord(boxArray, j) ?: return@runCatching null
+                    nums.add(value)
                 }
-                nums.add(value)
-            }
-            if (!valid) continue
 
-            val box = NormalizedBoundingBox.fromBox2d(nums) ?: continue
-            val stableId = "${rawLabel.lowercase()}_${(box.centerX * 10).toInt()}_${(box.centerY * 10).toInt()}"
-            val uniqueId = if (seenKeys.add(stableId)) stableId else "${stableId}_$i"
-            results.add(
+                val box = NormalizedBoundingBox.fromBox2d(nums) ?: return@runCatching null
+                val stableId = "${rawLabel.lowercase()}_${(box.centerX * 10).toInt()}_${(box.centerY * 10).toInt()}"
+                val uniqueId = if (seenKeys.add(stableId)) stableId else "${stableId}_$i"
                 DetectedObject(
                     id = uniqueId,
                     label = rawLabel,
                     box = box
                 )
-            )
+            }.getOrNull()
+
+            if (parsedItem != null) {
+                results.add(parsedItem)
+            }
         }
         return results
     }
 
-    /**
-     * Ensures spoken output is clean natural speech — never reads JSON braces, markdown bullets,
-     * brackets, or technical coordinates aloud.
-     */
+    private fun parseNumericCoord(array: JSONArray, index: Int): Double? {
+        val rawVal = array.opt(index) ?: return null
+        val d = when (rawVal) {
+            is Number -> rawVal.toDouble()
+            is String -> rawVal.trim().toDoubleOrNull() ?: return null
+            else -> return null
+        }
+        return if (d.isNaN() || d.isInfinite()) null else d
+    }
+
     fun sanitizeSpeech(text: String): String {
         return text
             .replace(Regex("```[\\s\\S]*?```"), " ")
@@ -161,13 +196,31 @@ object EvaResponseParser {
         }
     }
 
+    private fun stripMarkdownFences(raw: String): String {
+        val trimmed = raw.trim()
+        val fenceRegex = Regex("^```(?:json|JSON)?\\s*([\\s\\S]*?)\\s*```$")
+        val match = fenceRegex.find(trimmed)
+        if (match != null) {
+            return match.groupValues[1].trim()
+        }
+        return trimmed
+            .replace(Regex("```(?:json|JSON)?"), "")
+            .replace("```", "")
+            .trim()
+    }
+
     private fun parseJsonObjectOrNull(text: String): JSONObject? {
         if (!text.startsWith("{") || !text.endsWith("}")) return null
         return runCatching { JSONObject(text) }.getOrNull()
     }
 
-    private fun extractBalancedJsonObject(raw: String): String? {
-        val start = raw.indexOf('{')
+    private fun parseJsonArrayOrNull(text: String): JSONArray? {
+        if (!text.startsWith("[") || !text.endsWith("]")) return null
+        return runCatching { JSONArray(text) }.getOrNull()
+    }
+
+    private fun extractBalancedBlock(raw: String, openChar: Char, closeChar: Char): String? {
+        val start = raw.indexOf(openChar)
         if (start < 0) return null
         var depth = 0
         var inString = false
@@ -186,8 +239,8 @@ object EvaResponseParser {
             } else {
                 when (ch) {
                     '"' -> inString = true
-                    '{' -> depth++
-                    '}' -> {
+                    openChar -> depth++
+                    closeChar -> {
                         depth--
                         if (depth == 0) {
                             return raw.substring(start, i + 1)

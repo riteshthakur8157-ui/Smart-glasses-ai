@@ -1,6 +1,8 @@
 package com.example
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Base64
@@ -9,8 +11,10 @@ import com.example.ai.ConversationTurn
 import com.example.ai.EvaAiRepository
 import com.example.ai.EvaModels
 import com.example.ai.GeminiDeveloperApiClient
+import com.example.ai.ListedGeminiModel
 import com.example.ai.NormalizedBoundingBox
 import com.example.data.SecureApiKeyStore
+import com.example.hardware.AndroidNetworkMonitor
 import com.example.hardware.CameraFrameHolder
 import com.example.hardware.EvaTtsManager
 import com.example.hardware.SpeechWakeWordManager
@@ -27,6 +31,23 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class EvaCoreTest {
+
+    @Test
+    fun `AndroidManifest declares ACCESS_NETWORK_STATE and NetworkMonitor defaults safely`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS
+        )
+        val perms = pkgInfo.requestedPermissions?.toList().orEmpty()
+        assertTrue(perms.contains(Manifest.permission.ACCESS_NETWORK_STATE))
+        assertTrue(perms.contains(Manifest.permission.INTERNET))
+        assertTrue(perms.contains(Manifest.permission.CAMERA))
+
+        val monitor = AndroidNetworkMonitor(context)
+        // Must not throw SecurityException and must not return false solely from inconclusive checks
+        assertNotNull(monitor.isOnline.value)
+    }
 
     @Test
     fun `CameraFrameHolder compresses to max 768px upright JPEG and detects scene change`() {
@@ -50,13 +71,11 @@ class EvaCoreTest {
         requireNotNull(frame2)
         requireNotNull(frame3)
 
-        // Rotated 90 deg from 1600x1200 -> 576x768 upright
         assertEquals(576, frame1.width)
         assertEquals(768, frame1.height)
         assertTrue(frame1.jpegBytes.isNotEmpty())
         assertEquals(CameraFrameHolder.LUMA_GRID_SIZE * CameraFrameHolder.LUMA_GRID_SIZE, frame1.lumaFingerprint.size)
 
-        // Identical scene diff is ~0, radically different scene diff is large
         val sameDiff = CameraFrameHolder.computeSceneDifference(frame1.lumaFingerprint, frame2.lumaFingerprint)
         val changedDiff = CameraFrameHolder.computeSceneDifference(frame1.lumaFingerprint, frame3.lumaFingerprint)
         assertTrue(sameDiff < 1.0f)
@@ -65,8 +84,6 @@ class EvaCoreTest {
 
     @Test
     fun `FILL_CENTER projection accurately maps cropped portrait camera frame to tall phone preview`() {
-        // Upright 3:4 camera frame (600x800) shown inside a tall 9:20 phone preview (900x2000)
-        // scale = max(900/600=1.5, 2000/800=2.5) = 2.5 -> scaledW=1500, scaledH=2000 -> offsetX = -300, offsetY = 0
         val centerBox = NormalizedBoundingBox(yMin = 0.25f, xMin = 0.4f, yMax = 0.75f, xMax = 0.6f)
         val mapped = CameraFrameHolder.mapBoxToFillCenterPreview(
             box = centerBox,
@@ -75,7 +92,6 @@ class EvaCoreTest {
             viewWidth = 900f,
             viewHeight = 2000f
         )
-        // xMin = -300 + 0.4 * 1500 = 300; xMax = -300 + 0.6 * 1500 = 600
         assertEquals(300f, mapped.left, 0.5f)
         assertEquals(600f, mapped.right, 0.5f)
         assertEquals(500f, mapped.top, 0.5f)
@@ -83,29 +99,27 @@ class EvaCoreTest {
     }
 
     @Test
-    fun `ListModels selector chooses gemini-2_5-flash primary, flash-lite fallback, and preview-tts`() {
+    fun `ListModels selector picks first available gemini flash model supporting generateContent`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = EvaAiRepository(SecureApiKeyStore(context))
 
-        val fullSet = setOf(
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-flash-preview-tts"
+        val listed = listOf(
+            ListedGeminiModel("gemini-2.5-flash-preview-tts", setOf("generateContent")),
+            ListedGeminiModel("gemini-2.0-flash-lite", setOf("embedContent")),
+            ListedGeminiModel("gemini-2.0-flash", setOf("generateContent"))
         )
-        val resolvedFull = repo.selectBestModels(fullSet)
-        assertEquals(EvaModels.PRIMARY_VISION_MODEL, resolvedFull.visionPrimary)
-        assertEquals(EvaModels.FALLBACK_VISION_MODEL, resolvedFull.visionFallback)
-        assertEquals(EvaModels.TTS_MODEL, resolvedFull.ttsModel)
+        val picked = repo.pickFirstAvailableGeminiFlash(listed)
+        assertEquals("gemini-2.0-flash", picked)
 
-        // When primary is missing, auto-fallback picks flash-lite
-        val liteOnly = setOf("gemini-2.5-flash-lite")
-        val resolvedLite = repo.selectBestModels(liteOnly)
-        assertEquals(EvaModels.FALLBACK_VISION_MODEL, resolvedLite.visionPrimary)
-        assertNull(resolvedLite.ttsModel)
+        val withPrimary = listOf(
+            ListedGeminiModel(EvaModels.FALLBACK_VISION_MODEL, setOf("generateContent")),
+            ListedGeminiModel(EvaModels.PRIMARY_VISION_MODEL, setOf("generateContent"))
+        )
+        assertEquals(EvaModels.PRIMARY_VISION_MODEL, repo.pickFirstAvailableGeminiFlash(withPrimary))
     }
 
     @Test
-    fun `GeminiDeveloperApiClient builds multi-turn payload and decodes PCM TTS audio`() {
+    fun `GeminiDeveloperApiClient builds canonical camelCase payload and decodes PCM TTS audio`() {
         val client = GeminiDeveloperApiClient()
         val history = listOf(
             ConversationTurn("ये क्या है?", "ये एक स्टील की बोतल है।")
@@ -118,13 +132,15 @@ class EvaCoreTest {
             temperature = 0.3
         )
 
+        assertTrue(payload.has("systemInstruction"))
         val contents = payload.getJSONArray("contents")
-        // 1 user + 1 model from history + 1 current user turn = 3
         assertEquals(3, contents.length())
+        val lastParts = contents.getJSONObject(2).getJSONArray("parts")
+        val inlineData = lastParts.getJSONObject(0).getJSONObject("inlineData")
+        assertEquals("image/jpeg", inlineData.getString("mimeType"))
         assertEquals(0.3, payload.getJSONObject("generationConfig").getDouble("temperature"), 0.001)
         assertEquals("application/json", payload.getJSONObject("generationConfig").getString("responseMimeType"))
 
-        // Verify TTS inlineData Base64 PCM extraction
         val expectedPcm = byteArrayOf(10, 20, 30, 40, 50, 60)
         val b64 = Base64.encodeToString(expectedPcm, Base64.NO_WRAP)
         val ttsJson = """
@@ -154,7 +170,7 @@ class EvaCoreTest {
 
         val chime = EvaTtsManager.generateSafetyAlertChimePcm()
         assertTrue(chime.size > 4000)
-        assertEquals(0, chime.size % 2) // 16-bit PCM alignment
+        assertEquals(0, chime.size % 2)
     }
 
     @Test

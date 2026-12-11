@@ -83,6 +83,8 @@ class MainActivity : ComponentActivity() {
                     frameHolder = viewModel.frameHolder,
                     onTap = viewModel::onScreenTap,
                     onLongPress = viewModel::onScreenLongPress,
+                    onTestAiLongPress = viewModel::runTestAiOnce,
+                    onDismissTestAiReport = viewModel::dismissTestAiReport,
                     onSwipeUpSettings = viewModel::openSettingsSheet,
                     onDismissSettings = viewModel::closeSettingsSheet,
                     onSaveApiKey = viewModel::saveApiKey,

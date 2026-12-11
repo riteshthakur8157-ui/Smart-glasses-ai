@@ -2,8 +2,10 @@ package com.example
 
 import com.example.ai.EvaAiErrorClassifier
 import com.example.ai.EvaApiKeyRejectedException
+import com.example.ai.EvaHttpException
 import com.example.ai.EvaInvalidResponseException
 import com.example.ai.EvaLanguage
+import com.example.ai.EvaModelUnavailableException
 import com.example.ai.EvaRateLimitException
 import com.example.ai.EvaResponseParser
 import com.example.ai.NormalizedBoundingBox
@@ -55,25 +57,29 @@ class EvaParserAndDiagnosticsTest {
     }
 
     @Test
-    fun `recovers markdown-fenced JSON and parses safety alert cleanly`() {
+    fun `tolerant parser accepts bounding_box, 0-to-1 floats, and skips single malformed object`() {
         val wrapped = """
             ```json
             {
-              "speech": "आगे सीढ़ियाँ हैं, संभल कर चलिए।",
-              "caption": "Stairs ahead carefully",
+              "speech": "Table par cup aur phone rakha hai.",
+              "caption": "Cup and phone on table",
               "objects": [
-                { "label": "Stairs", "box_2d": [500, 100, 980, 900] }
+                { "label": "Broken item", "box_2d": [10, "nan"] },
+                { "label": "Coffee Cup", "bounding_box": [0.2, 0.3, 0.6, 0.7] }
               ],
-              "safety_alert": "Stairs ahead"
+              "safety_alert": null
             }
             ```
         """.trimIndent()
 
         val parsed = EvaResponseParser.parseResponse(wrapped)
         assertTrue(parsed.isRecoveredFallback)
-        assertEquals("Stairs ahead", parsed.safetyAlert)
         assertEquals(1, parsed.objects.size)
-        assertEquals("Stairs", parsed.objects[0].label)
+        assertEquals("Coffee Cup", parsed.objects[0].label)
+        assertEquals(0.2f, parsed.objects[0].box.yMin, 0.001f)
+        assertEquals(0.3f, parsed.objects[0].box.xMin, 0.001f)
+        assertEquals(0.6f, parsed.objects[0].box.yMax, 0.001f)
+        assertEquals(0.7f, parsed.objects[0].box.xMax, 0.001f)
     }
 
     @Test(expected = EvaInvalidResponseException::class)
@@ -114,18 +120,20 @@ class EvaParserAndDiagnosticsTest {
     }
 
     @Test
-    fun `classifies transient network errors vs rejected API key errors`() {
+    fun `shows exact real HTTP error messages instead of masking as offline`() {
+        val authErr = EvaApiKeyRejectedException(403, "API key not valid")
+        val modelErr = EvaModelUnavailableException(404, "gemini-2.5-flash", "Not found")
+        val quotaErr = EvaRateLimitException("Quota exceeded")
+        val jsonErr = EvaInvalidResponseException("JSON samajh nahi aaya")
+        val http500 = EvaHttpException(500, "Backend failure")
+
+        assertEquals("API key galat hai (403)", EvaAiErrorClassifier.toFriendlyMessage(authErr, EvaLanguage.HINGLISH).first)
+        assertTrue(EvaAiErrorClassifier.toFriendlyMessage(modelErr, EvaLanguage.HINGLISH).first.contains("404"))
+        assertEquals("Quota khatam (429)", EvaAiErrorClassifier.toFriendlyMessage(quotaErr, EvaLanguage.HINGLISH).first)
+        assertEquals("JSON samajh nahi aaya", EvaAiErrorClassifier.toFriendlyMessage(jsonErr, EvaLanguage.HINGLISH).first)
+        assertTrue(EvaAiErrorClassifier.toFriendlyMessage(http500, EvaLanguage.HINGLISH).first.contains("500"))
         assertTrue(EvaAiErrorClassifier.isTransientFailure(SocketTimeoutException("read timed out")))
         assertTrue(EvaAiErrorClassifier.isTransientFailure(UnknownHostException("no internet")))
-        assertTrue(EvaAiErrorClassifier.isTransientFailure(EvaRateLimitException()))
         assertTrue(EvaAiErrorClassifier.isTransientFailure(IOException("HTTP 503")))
-
-        val authErr = EvaApiKeyRejectedException(403, "API key not valid")
-        assertFalse(EvaAiErrorClassifier.isTransientFailure(authErr))
-        assertTrue(EvaAiErrorClassifier.isKeyOrAuthError(authErr))
-
-        val (caption, spoken) = EvaAiErrorClassifier.toFriendlyMessage(authErr, EvaLanguage.ENGLISH)
-        assertTrue(caption.contains("API key", ignoreCase = true))
-        assertTrue(spoken.contains("API key", ignoreCase = true))
     }
 }

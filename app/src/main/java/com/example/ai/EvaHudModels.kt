@@ -1,14 +1,14 @@
 package com.example.ai
 
+import kotlinx.coroutines.TimeoutCancellationException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import kotlinx.coroutines.TimeoutCancellationException
 
 /**
  * Normalized bounding box in [0f, 1f] coordinates relative to the full camera frame.
- * Gemini returns box_2d as [ymin, xmin, ymax, xmax] integers in 0..1000.
+ * Supports box_2d / bounding_box in either 0..1000 or 0..1 coordinates.
  */
 data class NormalizedBoundingBox(
     val yMin: Float,
@@ -22,7 +22,7 @@ data class NormalizedBoundingBox(
     val centerY: Float get() = (yMin + yMax) * 0.5f
 
     companion object {
-        private const val MIN_SPAN = 0.015f
+        private const val MIN_SPAN = 0.01f
 
         fun fromBox2d(raw: List<Number>): NormalizedBoundingBox? {
             if (raw.size != 4) return null
@@ -69,6 +69,25 @@ data class EvaAiResponse(
     val isRecoveredFallback: Boolean = false
 )
 
+data class EvaVisionCallOutcome(
+    val response: EvaAiResponse,
+    val modelUsed: String,
+    val latencyMs: Long,
+    val rawText: String
+)
+
+data class EvaDebugMetrics(
+    val lastStatus: String = "READY",
+    val modelUsed: String = EvaModels.PRIMARY_VISION_MODEL,
+    val latencyMs: Long = 0L,
+    val objectCount: Int = 0
+)
+
+data class ListedGeminiModel(
+    val name: String,
+    val supportedMethods: Set<String>
+)
+
 enum class EvaScanStatus {
     NEEDS_KEY,
     NEEDS_PERMISSION,
@@ -92,16 +111,23 @@ class EvaApiKeyRejectedException(
 ) : Exception(message)
 
 class EvaModelUnavailableException(
+    val httpCode: Int,
     val modelName: String,
     message: String
 ) : Exception(message)
 
 class EvaRateLimitException(
-    message: String = "Too many requests to Gemini API."
+    message: String = "Quota khatam (429)"
 ) : Exception(message)
+
+class EvaHttpException(
+    val httpCode: Int,
+    val rawMessage: String
+) : Exception("HTTP $httpCode: $rawMessage")
 
 class EvaInvalidResponseException(
     message: String,
+    val rawPayload: String = "",
     cause: Throwable? = null
 ) : Exception(message, cause)
 
@@ -120,6 +146,7 @@ object EvaAiErrorClassifier {
                 is UnknownHostException,
                 is ConnectException,
                 is IOException -> return true
+                is EvaHttpException -> return current.httpCode >= 500
             }
             val msg = current.message.orEmpty().lowercase()
             if (msg.contains("503") || msg.contains("500") || msg.contains("502") ||
@@ -146,36 +173,106 @@ object EvaAiErrorClassifier {
         return false
     }
 
+    fun isRealNetworkOffline(throwable: Throwable): Boolean {
+        val root = rootCause(throwable)
+        return root is UnknownHostException || root is ConnectException
+    }
+
+    fun extractHttpStatusLabel(throwable: Throwable): String {
+        var current: Throwable? = throwable
+        var depth = 0
+        while (current != null && depth < 8) {
+            when (current) {
+                is EvaApiKeyRejectedException -> return "ERR ${current.httpCode}"
+                is EvaModelUnavailableException -> return "ERR ${current.httpCode}"
+                is EvaRateLimitException -> return "ERR 429"
+                is EvaHttpException -> return "ERR ${current.httpCode}"
+                is EvaInvalidResponseException -> return "BAD JSON"
+                is UnknownHostException, is ConnectException -> return "OFFLINE"
+                is SocketTimeoutException, is TimeoutCancellationException -> return "TIMEOUT"
+            }
+            current = current.cause
+            depth++
+        }
+        return "ERR"
+    }
+
     /**
-     * Returns a pair of (short caption, natural spoken sentence) for user-friendly error reporting.
+     * Returns (one-line real screen error, natural spoken line).
+     * Never masks real HTTP errors as "Internet nahi hai".
      */
     fun toFriendlyMessage(throwable: Throwable, language: EvaLanguage): Pair<String, String> {
         val root = rootCause(throwable)
         return when {
-            isKeyOrAuthError(throwable) -> when (language) {
-                EvaLanguage.ENGLISH -> "Check Gemini API key" to "Your Gemini API key looks invalid. Swipe up to update it."
-                EvaLanguage.HINDI -> "API key जांचें" to "आपकी Gemini API key काम नहीं कर रही, कृपया सेटिंग्स में बदलें।"
-                EvaLanguage.HINGLISH -> "Gemini API key check karein" to "Aapki Gemini API key kaam nahi kar rahi, swipe up karke check karein."
+            root is EvaMissingApiKeyException -> {
+                val msg = "API key missing"
+                msg to msg
             }
-            root is UnknownHostException || root is ConnectException -> when (language) {
-                EvaLanguage.ENGLISH -> "No internet connection" to "I am offline right now. I will retry when internet is back."
-                EvaLanguage.HINDI -> "इंटरनेट नहीं है" to "अभी इंटरनेट कनेक्शन नहीं है, कनेक्ट होते ही मैं फिर से देखूँगी।"
-                EvaLanguage.HINGLISH -> "Internet nahi hai" to "Abhi internet nahi hai, connection aate hi main phir se scan karungi."
+            root is EvaApiKeyRejectedException -> {
+                val msg = "API key galat hai (${root.httpCode})"
+                val spoken = if (language == EvaLanguage.ENGLISH) {
+                    "Your Gemini API key was rejected with error ${root.httpCode}."
+                } else {
+                    "Aapki Gemini API key galat hai, error ${root.httpCode}."
+                }
+                msg to spoken
             }
-            root is EvaRateLimitException -> when (language) {
-                EvaLanguage.ENGLISH -> "Slowing down briefly" to "Too many requests right now, give me a few seconds."
-                EvaLanguage.HINDI -> "थोड़ा रुकिए" to "अभी थोड़ा ज़्यादा लोड है, मैं कुछ सेकंड में फिर कोशिश करूँगी।"
-                EvaLanguage.HINGLISH -> "Thoda rukiye" to "Abhi request limit aa gayi hai, kuch second mein phir try karti hoon."
+            root is EvaModelUnavailableException -> {
+                val msg = "Model nahi mila (${root.httpCode}): ${root.modelName}"
+                val spoken = if (language == EvaLanguage.ENGLISH) {
+                    "Gemini model unavailable, error ${root.httpCode}."
+                } else {
+                    "Model nahi mila, error ${root.httpCode}."
+                }
+                msg to spoken
             }
-            root is SocketTimeoutException || root is TimeoutCancellationException -> when (language) {
-                EvaLanguage.ENGLISH -> "Connection slow, retrying" to "The network is a bit slow right now, trying again."
-                EvaLanguage.HINDI -> "नेटवर्क धीमा है" to "नेटवर्क थोड़ा धीमा है, मैं फिर कोशिश करती हूँ।"
-                EvaLanguage.HINGLISH -> "Network dheema hai" to "Network thoda slow hai, main phir try karti hoon."
+            root is EvaRateLimitException -> {
+                val msg = "Quota khatam (429)"
+                val spoken = if (language == EvaLanguage.ENGLISH) {
+                    "Gemini quota limit reached, retrying shortly."
+                } else {
+                    "Quota khatam ho gaya hai, thodi der mein phir koshish karti hoon."
+                }
+                msg to spoken
             }
-            else -> when (language) {
-                EvaLanguage.ENGLISH -> "Couldn't read the scene" to "I had trouble checking that. Let me try again shortly."
-                EvaLanguage.HINDI -> "अभी देख नहीं पाई" to "माफ़ कीजिए, अभी ठीक से समझ नहीं पाई। थोड़ी देर में फिर देखती हूँ।"
-                EvaLanguage.HINGLISH -> "Abhi samajh nahi aaya" to "Sorry, abhi theek se dekh nahi paayi. Main phir try karti hoon."
+            root is EvaInvalidResponseException -> {
+                val msg = "JSON samajh nahi aaya"
+                val spoken = if (language == EvaLanguage.ENGLISH) {
+                    "I could not read the model response."
+                } else {
+                    "Model ka jawab samajh nahi aaya."
+                }
+                msg to spoken
+            }
+            root is EvaHttpException -> {
+                val detail = root.rawMessage.replace('\n', ' ').trim().take(52)
+                val msg = if (detail.isNotBlank()) "HTTP ${root.httpCode}: $detail" else "HTTP ${root.httpCode}"
+                msg to "Gemini error ${root.httpCode}"
+            }
+            root is UnknownHostException || root is ConnectException -> {
+                val detail = root.message?.take(42)?.ifBlank { "No internet" } ?: "No internet"
+                val msg = "Internet nahi hai ($detail)"
+                val spoken = if (language == EvaLanguage.ENGLISH) {
+                    "No internet connection right now."
+                } else {
+                    "Abhi internet connection nahi hai."
+                }
+                msg to spoken
+            }
+            root is SocketTimeoutException || root is TimeoutCancellationException -> {
+                val msg = "Timeout: Gemini jawab nahi de raha"
+                val spoken = if (language == EvaLanguage.ENGLISH) {
+                    "Connection timed out, retrying."
+                } else {
+                    "Network timeout ho gaya, phir try karti hoon."
+                }
+                msg to spoken
+            }
+            else -> {
+                val errName = root::class.java.simpleName.ifBlank { "Error" }
+                val detail = root.message?.replace('\n', ' ')?.trim()?.take(48).orEmpty()
+                val msg = if (detail.isNotBlank()) "$errName: $detail" else errName
+                msg to "Error: $errName"
             }
         }
     }

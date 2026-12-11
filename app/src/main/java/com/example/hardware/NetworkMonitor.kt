@@ -15,6 +15,10 @@ interface NetworkStatusProvider {
     fun refreshNow(): Boolean
 }
 
+/**
+ * Advisory network monitor. Never used as a hard gate before Gemini requests;
+ * defaults to `true` whenever connectivity cannot be determined.
+ */
 class AndroidNetworkMonitor(context: Context) : NetworkStatusProvider {
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -80,15 +84,14 @@ class AndroidNetworkMonitor(context: Context) : NetworkStatusProvider {
     }
 
     private fun checkCurrentlyOnline(): Boolean {
-        val cm = connectivityManager ?: return false
+        val cm = connectivityManager ?: return true
         return runCatching {
             val active = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(active) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
-        }.getOrDefault(false)
+            val caps = cm.getNetworkCapabilities(active) ?: return true
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrElse { err ->
+            EvaLogger.warn("NET", "connectivity_check_inconclusive_defaulting_true", throwable = err)
+            true
+        }
     }
 }
