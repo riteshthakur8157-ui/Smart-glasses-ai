@@ -1,0 +1,881 @@
+package com.example.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.ai.DetectedObject
+import com.example.ai.EvaLanguage
+import com.example.ai.EvaScanStatus
+import com.example.ai.ScanSpeed
+import com.example.hardware.CameraFrameHolder
+import com.example.ui.theme.EvaAmber
+import com.example.ui.theme.EvaBorderSubtle
+import com.example.ui.theme.EvaNeonGreen
+import com.example.ui.theme.EvaNeonGreenSoft
+import com.example.ui.theme.EvaSafetyBacking
+import com.example.ui.theme.EvaSafetyRed
+import com.example.ui.theme.EvaTextPrimary
+import com.example.ui.theme.EvaTextSecondary
+import com.example.ui.theme.GlassesBacking
+import com.example.ui.theme.GlassesBlack
+import com.example.ui.theme.GlassesLabelBacking
+import com.example.ui.theme.GlassesSurface
+import com.example.viewmodel.EvaHudUiState
+import kotlin.math.roundToInt
+
+/**
+ * Minimal smart-glasses AR HUD overlay:
+ * - Full-screen gesture surface: Tap = Ask, Long-press = Pause/Resume, Swipe-up = Settings
+ * - Thin neon-green (#00FF66) rounded bounding boxes + short labels mapped with exact FILL_CENTER crop math
+ * - Tiny status dot + pulsing mic indicator when listening
+ * - Single high-contrast bottom caption line (max 2 lines)
+ * - No tabs, no menus, no extra chrome
+ */
+@Composable
+fun EvaGlassesHudScreen(
+    uiState: EvaHudUiState,
+    frameHolder: CameraFrameHolder,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    onSwipeUpSettings: () -> Unit,
+    onDismissSettings: () -> Unit,
+    onSaveApiKey: (String) -> Unit,
+    onClearApiKey: () -> Unit,
+    onRequestPermissions: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onLanguageSelected: (EvaLanguage) -> Unit,
+    onScanSpeedSelected: (ScanSpeed) -> Unit,
+    onVoiceToggle: (Boolean) -> Unit,
+    onWakeWordToggle: (Boolean) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(GlassesBlack)
+    ) {
+        // 1. Live full-screen rear camera background
+        if (uiState.hasApiKey) {
+            CameraBackgroundLayer(
+                cameraGranted = uiState.permissions.cameraGranted,
+                frameHolder = frameHolder,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // 2. First-run API key paste screen
+        if (!uiState.hasApiKey) {
+            FirstRunApiKeyScreen(
+                errorText = uiState.apiKeyError,
+                isVerifying = uiState.isVerifyingApiKey,
+                onSaveApiKey = onSaveApiKey
+            )
+            return@Box
+        }
+
+        // 3. Camera/Mic permission rationale overlay (if Camera not yet granted)
+        if (!uiState.permissions.cameraGranted) {
+            PermissionRationaleOverlay(
+                onRequestPermissions = onRequestPermissions,
+                onOpenAppSettings = onOpenAppSettings
+            )
+            return@Box
+        }
+
+        // 4. Full-screen gesture layer: Tap = Ask, Long-press = Pause/Resume, Swipe-up = Settings
+        var cumulativeVerticalDrag by remember { mutableFloatStateOf(0f) }
+        var swipeTriggered by remember { mutableStateOf(false) }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("eva_gesture_surface")
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { onTap() },
+                        onLongPress = { onLongPress() }
+                    )
+                }
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            cumulativeVerticalDrag = 0f
+                            swipeTriggered = false
+                        },
+                        onVerticalDrag = { _, dragAmount ->
+                            cumulativeVerticalDrag += dragAmount
+                            if (!swipeTriggered && cumulativeVerticalDrag < -96f) {
+                                swipeTriggered = true
+                                onSwipeUpSettings()
+                            }
+                        },
+                        onDragEnd = {
+                            cumulativeVerticalDrag = 0f
+                            swipeTriggered = false
+                        },
+                        onDragCancel = {
+                            cumulativeVerticalDrag = 0f
+                            swipeTriggered = false
+                        }
+                    )
+                }
+        ) {
+            // 5. Smoothly animated neon-green object bounding boxes with exact FILL_CENTER projection
+            BoundingBoxesOverlay(
+                objects = uiState.detectedObjects,
+                frameWidth = uiState.frameWidth,
+                frameHeight = uiState.frameHeight,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // 6. Top-right tiny status dot + small mic pulse when listening
+            TopMinimalIndicators(
+                status = uiState.status,
+                isListening = uiState.isListening,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 14.dp, end = 16.dp)
+            )
+
+            // 7. Slim safety hazard banner ONLY when a real hazard is detected
+            AnimatedVisibility(
+                visible = !uiState.safetyAlert.isNullOrBlank(),
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(250)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 16.dp, start = 16.dp, end = 64.dp)
+            ) {
+                val alertText = uiState.safetyAlert.orEmpty()
+                val alertCd = stringResource(R.string.cd_safety_alert)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .testTag("safety_alert_banner")
+                        .semantics { contentDescription = "$alertCd: $alertText" }
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(EvaSafetyBacking)
+                        .border(1.5.dp, EvaSafetyRed, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = EvaSafetyRed,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = alertText,
+                        color = EvaTextPrimary,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // 8. Bottom single high-contrast caption line (max 2 lines)
+            val displayCaption = when {
+                uiState.isListening && uiState.partialTranscript.isNotBlank() -> uiState.partialTranscript
+                uiState.isListening -> when (uiState.settings.language) {
+                    EvaLanguage.ENGLISH -> "Listening…"
+                    EvaLanguage.HINDI -> "सुन रही हूँ…"
+                    EvaLanguage.HINGLISH -> "Sun rahi hoon…"
+                }
+                else -> uiState.caption
+            }
+
+            AnimatedVisibility(
+                visible = displayCaption.isNotBlank(),
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(220)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 22.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 600.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(GlassesBacking)
+                        .border(1.dp, EvaBorderSubtle, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 18.dp, vertical = 12.dp)
+                        .testTag("bottom_caption_bar")
+                ) {
+                    Text(
+                        text = displayCaption,
+                        color = if (uiState.isListening) EvaNeonGreen else EvaTextPrimary,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontSize = 19.sp,
+                            lineHeight = 25.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        // 9. Swipe-up minimal settings sheet
+        if (uiState.isSettingsSheetOpen) {
+            EvaSettingsBottomSheet(
+                uiState = uiState,
+                onDismiss = onDismissSettings,
+                onSaveApiKey = onSaveApiKey,
+                onClearApiKey = onClearApiKey,
+                onLanguageSelected = onLanguageSelected,
+                onScanSpeedSelected = onScanSpeedSelected,
+                onVoiceToggle = onVoiceToggle,
+                onWakeWordToggle = onWakeWordToggle
+            )
+        }
+    }
+}
+
+@Composable
+private fun BoundingBoxesOverlay(
+    objects: List<DetectedObject>,
+    frameWidth: Int,
+    frameHeight: Int,
+    modifier: Modifier = Modifier
+) {
+    BoxWithConstraints(modifier = modifier) {
+        val density = LocalDensity.current
+        val viewWidthPx = with(density) { maxWidth.toPx() }
+        val viewHeightPx = with(density) { maxHeight.toPx() }
+
+        objects.forEach { detected ->
+            key(detected.id) {
+                val mapped = CameraFrameHolder.mapBoxToFillCenterPreview(
+                    box = detected.box,
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    viewWidth = viewWidthPx,
+                    viewHeight = viewHeightPx
+                )
+                AnimatedObjectBox(
+                    label = detected.label,
+                    targetLeft = mapped.left,
+                    targetTop = mapped.top,
+                    targetRight = mapped.right,
+                    targetBottom = mapped.bottom,
+                    maxViewWidth = viewWidthPx
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnimatedObjectBox(
+    label: String,
+    targetLeft: Float,
+    targetTop: Float,
+    targetRight: Float,
+    targetBottom: Float,
+    maxViewWidth: Float
+) {
+    val animSpec = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
+    val left by animateFloatAsState(targetLeft, animSpec, label = "box_left")
+    val top by animateFloatAsState(targetTop, animSpec, label = "box_top")
+    val right by animateFloatAsState(targetRight, animSpec, label = "box_right")
+    val bottom by animateFloatAsState(targetBottom, animSpec, label = "box_bottom")
+
+    val boxW = (right - left).coerceAtLeast(24f)
+    val boxH = (bottom - top).coerceAtLeast(24f)
+
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val strokePx = 2.dp.toPx()
+        val cornerPx = 10.dp.toPx()
+        drawRoundRect(
+            color = EvaNeonGreen,
+            topLeft = Offset(left, top),
+            size = Size(boxW, boxH),
+            cornerRadius = CornerRadius(cornerPx, cornerPx),
+            style = Stroke(width = strokePx)
+        )
+    }
+
+    // Short label directly above the bounding box (clamped inside the top edge)
+    val density = LocalDensity.current
+    val labelHeightPx = with(density) { 28.dp.toPx() }
+    val labelTopPx = (top - labelHeightPx - with(density) { 4.dp.toPx() }).coerceAtLeast(
+        with(density) { 10.dp.toPx() }
+    )
+    val labelLeftPx = left.coerceIn(
+        with(density) { 8.dp.toPx() },
+        (maxViewWidth - with(density) { 140.dp.toPx() }).coerceAtLeast(8f)
+    )
+
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(labelLeftPx.roundToInt(), labelTopPx.roundToInt()) }
+            .clip(RoundedCornerShape(8.dp))
+            .background(GlassesLabelBacking)
+            .border(1.dp, EvaNeonGreen, RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = label,
+            color = EvaNeonGreen,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun TopMinimalIndicators(
+    status: EvaScanStatus,
+    isListening: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val dotColor = when (status) {
+        EvaScanStatus.SCANNING,
+        EvaScanStatus.SPEAKING,
+        EvaScanStatus.LISTENING -> EvaNeonGreen
+        EvaScanStatus.THINKING -> Color(0xFF66FFB2)
+        EvaScanStatus.PAUSED,
+        EvaScanStatus.BATTERY_SAVER -> EvaAmber
+        EvaScanStatus.OFFLINE,
+        EvaScanStatus.ERROR -> EvaSafetyRed
+        EvaScanStatus.NEEDS_KEY,
+        EvaScanStatus.NEEDS_PERMISSION -> EvaTextSecondary
+    }
+
+    val statusCd = stringResource(R.string.cd_status_indicator)
+    val listenCd = stringResource(R.string.cd_listening_indicator)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier
+    ) {
+        if (isListening) {
+            val infiniteTransition = rememberInfiniteTransition(label = "mic_pulse")
+            val pulseScale by infiniteTransition.animateFloat(
+                initialValue = 0.92f,
+                targetValue = 1.16f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(550, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "mic_scale"
+            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(34.dp)
+                    .scale(pulseScale)
+                    .clip(CircleShape)
+                    .background(GlassesBacking)
+                    .border(1.5.dp, EvaNeonGreen, CircleShape)
+                    .testTag("mic_listening_indicator")
+                    .semantics { contentDescription = listenCd }
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Mic,
+                    contentDescription = null,
+                    tint = EvaNeonGreen,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+                .testTag("status_dot")
+                .semantics { contentDescription = "$statusCd: ${status.name}" }
+        )
+    }
+}
+
+@Composable
+private fun FirstRunApiKeyScreen(
+    errorText: String?,
+    isVerifying: Boolean,
+    onSaveApiKey: (String) -> Unit
+) {
+    var keyInput by remember { mutableStateOf("") }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(GlassesBlack)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(24.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 460.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            Text(
+                text = stringResource(R.string.setup_title),
+                color = EvaNeonGreen,
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = stringResource(R.string.setup_subtitle),
+                color = EvaTextSecondary,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                textAlign = TextAlign.Center
+            )
+
+            OutlinedTextField(
+                value = keyInput,
+                onValueChange = { keyInput = it },
+                label = { Text(stringResource(R.string.setup_api_key_label)) },
+                placeholder = { Text(stringResource(R.string.setup_api_key_hint)) },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onSaveApiKey(keyInput) }),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = EvaNeonGreen,
+                    unfocusedBorderColor = EvaBorderSubtle,
+                    focusedLabelColor = EvaNeonGreen,
+                    unfocusedLabelColor = EvaTextSecondary,
+                    focusedTextColor = EvaTextPrimary,
+                    unfocusedTextColor = EvaTextPrimary,
+                    cursorColor = EvaNeonGreen
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("first_run_api_key_input")
+            )
+
+            if (!errorText.isNullOrBlank()) {
+                Text(
+                    text = errorText,
+                    color = EvaSafetyRed,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Button(
+                onClick = { onSaveApiKey(keyInput) },
+                enabled = keyInput.trim().length >= 16 && !isVerifying,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = EvaNeonGreen,
+                    contentColor = GlassesBlack
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("first_run_continue_button")
+            ) {
+                if (isVerifying) {
+                    CircularProgressIndicator(
+                        color = GlassesBlack,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.setup_continue),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionRationaleOverlay(
+    onRequestPermissions: () -> Unit,
+    onOpenAppSettings: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(GlassesBlack)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(24.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 460.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.perm_title),
+                color = EvaNeonGreen,
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = stringResource(R.string.perm_body),
+                color = EvaTextPrimary,
+                style = MaterialTheme.typography.bodyLarge,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onRequestPermissions,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = EvaNeonGreen,
+                    contentColor = GlassesBlack
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("grant_permissions_button")
+            ) {
+                Text(
+                    text = stringResource(R.string.perm_grant_button),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+            }
+            OutlinedButton(
+                onClick = onOpenAppSettings,
+                border = BorderStroke(1.dp, EvaBorderSubtle),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = EvaTextSecondary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("open_settings_button")
+            ) {
+                Text(text = stringResource(R.string.perm_open_settings))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun EvaSettingsBottomSheet(
+    uiState: EvaHudUiState,
+    onDismiss: () -> Unit,
+    onSaveApiKey: (String) -> Unit,
+    onClearApiKey: () -> Unit,
+    onLanguageSelected: (EvaLanguage) -> Unit,
+    onScanSpeedSelected: (ScanSpeed) -> Unit,
+    onVoiceToggle: (Boolean) -> Unit,
+    onWakeWordToggle: (Boolean) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var apiKeyDraft by remember { mutableStateOf("") }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = GlassesSurface,
+        contentColor = EvaTextPrimary
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+                .verticalScroll(rememberScrollState())
+                .testTag("eva_settings_sheet")
+        ) {
+            Text(
+                text = stringResource(R.string.settings_title),
+                color = EvaNeonGreen,
+                style = MaterialTheme.typography.titleLarge
+            )
+
+            // 1. Language
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_language_section),
+                    color = EvaTextSecondary,
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    EvaLanguage.entries.forEach { lang ->
+                        val selected = uiState.settings.language == lang
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onLanguageSelected(lang) },
+                            label = { Text(lang.displayName) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = EvaNeonGreenSoft,
+                                selectedLabelColor = EvaNeonGreen,
+                                labelColor = EvaTextSecondary
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = EvaBorderSubtle,
+                                selectedBorderColor = EvaNeonGreen
+                            ),
+                            modifier = Modifier.testTag("lang_chip_${lang.storageKey}")
+                        )
+                    }
+                }
+            }
+
+            // 2. Auto-scan speed
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_scan_speed_section),
+                    color = EvaTextSecondary,
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    ScanSpeed.entries.forEach { speed ->
+                        val selected = uiState.settings.scanSpeed == speed
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onScanSpeedSelected(speed) },
+                            label = { Text(speed.displayName) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = EvaNeonGreenSoft,
+                                selectedLabelColor = EvaNeonGreen,
+                                labelColor = EvaTextSecondary
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = EvaBorderSubtle,
+                                selectedBorderColor = EvaNeonGreen
+                            ),
+                            modifier = Modifier.testTag("speed_chip_${speed.storageKey}")
+                        )
+                    }
+                }
+            }
+
+            // 3. Voice On/Off
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_voice_toggle),
+                    color = EvaTextPrimary,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Switch(
+                    checked = uiState.settings.voiceEnabled,
+                    onCheckedChange = onVoiceToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = GlassesBlack,
+                        checkedTrackColor = EvaNeonGreen
+                    ),
+                    modifier = Modifier.testTag("voice_enabled_switch")
+                )
+            }
+
+            // 4. Optional "Hey Eva" wake-word toggle
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_wake_word_toggle),
+                    color = EvaTextPrimary,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Switch(
+                    checked = uiState.settings.wakeWordEnabled,
+                    onCheckedChange = onWakeWordToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = GlassesBlack,
+                        checkedTrackColor = EvaNeonGreen
+                    ),
+                    modifier = Modifier.testTag("wake_word_switch")
+                )
+            }
+
+            // 5. Gemini API Key update/clear
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_api_key_section) +
+                        (uiState.maskedApiKey?.let { " ($it)" } ?: ""),
+                    color = EvaTextSecondary,
+                    style = MaterialTheme.typography.labelLarge
+                )
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = { apiKeyDraft = it },
+                    placeholder = { Text(stringResource(R.string.setup_api_key_hint)) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = EvaNeonGreen,
+                        unfocusedBorderColor = EvaBorderSubtle,
+                        focusedTextColor = EvaTextPrimary,
+                        unfocusedTextColor = EvaTextPrimary,
+                        cursorColor = EvaNeonGreen
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_api_key_input")
+                )
+                if (!uiState.apiKeyError.isNullOrBlank()) {
+                    Text(
+                        text = uiState.apiKeyError,
+                        color = EvaSafetyRed,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Button(
+                        onClick = {
+                            if (apiKeyDraft.isNotBlank()) {
+                                onSaveApiKey(apiKeyDraft)
+                                apiKeyDraft = ""
+                            }
+                        },
+                        enabled = apiKeyDraft.trim().length >= 16,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = EvaNeonGreen,
+                            contentColor = GlassesBlack
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("settings_save_key_button")
+                    ) {
+                        Text(stringResource(R.string.settings_save_key))
+                    }
+                    OutlinedButton(
+                        onClick = onClearApiKey,
+                        border = BorderStroke(1.dp, EvaSafetyRed),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = EvaSafetyRed),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("settings_clear_key_button")
+                    ) {
+                        Text(stringResource(R.string.settings_clear_key))
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+    }
+}

@@ -1,145 +1,75 @@
 package com.example.ai
 
-import com.example.BuildConfig
-
-enum class AiProviderType(
-    val wireId: String,
+enum class EvaLanguage(
+    val storageKey: String,
     val displayName: String,
-    val integrationType: String,
-    val endpointVersion: String
+    val speechLocaleTag: String,
+    val promptHint: String
 ) {
-    FIREBASE_AI_LOGIC(
-        wireId = "firebase_ai_logic",
-        displayName = "Firebase AI Logic",
-        integrationType = "Firebase SDK (App Check)",
-        endpointVersion = "Firebase AI SDK"
+    HINGLISH(
+        storageKey = "hinglish",
+        displayName = "Hinglish",
+        speechLocaleTag = "hi-IN",
+        promptHint = "Reply in natural spoken Hinglish (everyday Hindi + simple English words)."
     ),
-    GEMINI_DEVELOPER_API(
-        wireId = "gemini_developer_api",
-        displayName = "Gemini Developer API",
-        integrationType = "Direct REST Integration",
-        endpointVersion = "v1beta"
+    HINDI(
+        storageKey = "hindi",
+        displayName = "हिन्दी",
+        speechLocaleTag = "hi-IN",
+        promptHint = "Reply in natural everyday spoken Hindi (Devanagari script)."
+    ),
+    ENGLISH(
+        storageKey = "english",
+        displayName = "English",
+        speechLocaleTag = "en-IN",
+        promptHint = "Reply in natural everyday spoken English."
     );
 
     companion object {
-        fun fromWire(raw: String?): AiProviderType =
-            entries.firstOrNull { it.wireId.equals(raw?.trim(), ignoreCase = true) }
-                ?: FIREBASE_AI_LOGIC
+        fun fromStorageKey(key: String?): EvaLanguage =
+            entries.firstOrNull { it.storageKey.equals(key, ignoreCase = true) } ?: HINGLISH
     }
 }
 
-data class AiModelSpec(
-    val id: String,
+enum class ScanSpeed(
+    val storageKey: String,
     val displayName: String,
-    val provider: AiProviderType,
-    val summary: String
-)
-
-object EvaModelCatalog {
-    val firebaseModels: List<AiModelSpec> = listOf(
-        AiModelSpec(
-            id = "gemini-4-hydrogen",
-            displayName = "Gemini 4 Hydrogen",
-            provider = AiProviderType.FIREBASE_AI_LOGIC,
-            summary = "Primary multimodal + vision model"
-        ),
-        AiModelSpec(
-            id = "gemini-3.5-flash-lite",
-            displayName = "Gemini 3.5 Flash Lite",
-            provider = AiProviderType.FIREBASE_AI_LOGIC,
-            summary = "Low-latency fast scan fallback"
-        ),
-        AiModelSpec(
-            id = "gemini-3.8-flash",
-            displayName = "Gemini 3.8 Flash",
-            provider = AiProviderType.FIREBASE_AI_LOGIC,
-            summary = "Balanced speed and reasoning"
-        )
-    )
-
-    val developerApiModels: List<AiModelSpec> = listOf(
-        AiModelSpec(
-            id = "gemini-2.5-flash",
-            displayName = "Gemini 2.5 Flash",
-            provider = AiProviderType.GEMINI_DEVELOPER_API,
-            summary = "Fast multimodal REST model"
-        ),
-        AiModelSpec(
-            id = "gemini-2.5-flash-lite",
-            displayName = "Gemini 2.5 Flash Lite",
-            provider = AiProviderType.GEMINI_DEVELOPER_API,
-            summary = "Lowest-latency REST model"
-        ),
-        AiModelSpec(
-            id = "gemini-2.5-pro",
-            displayName = "Gemini 2.5 Pro",
-            provider = AiProviderType.GEMINI_DEVELOPER_API,
-            summary = "High-accuracy complex reasoning"
-        )
-    )
-
-    fun modelsFor(provider: AiProviderType, discoveredDevModels: List<String> = emptyList()): List<AiModelSpec> {
-        if (provider == AiProviderType.FIREBASE_AI_LOGIC) return firebaseModels
-        val curatedIds = developerApiModels.map { it.id }.toSet()
-        val extra = discoveredDevModels
-            .filter { it !in curatedIds && it.startsWith("gemini-", ignoreCase = true) }
-            .take(8)
-            .map { id ->
-                AiModelSpec(
-                    id = id,
-                    displayName = id,
-                    provider = AiProviderType.GEMINI_DEVELOPER_API,
-                    summary = "Discovered via API"
-                )
-            }
-        return developerApiModels + extra
-    }
-
-    fun defaultModelFor(provider: AiProviderType): String = when (provider) {
-        AiProviderType.FIREBASE_AI_LOGIC -> "gemini-4-hydrogen"
-        AiProviderType.GEMINI_DEVELOPER_API -> "gemini-2.5-flash"
-    }
-}
-
-data class AiTuningConfig(
-    val provider: AiProviderType = AiProviderType.FIREBASE_AI_LOGIC,
-    val firebaseModelId: String = EvaModelCatalog.defaultModelFor(AiProviderType.FIREBASE_AI_LOGIC),
-    val developerApiModelId: String = EvaModelCatalog.defaultModelFor(AiProviderType.GEMINI_DEVELOPER_API),
-    val temperature: Float = 0.4f,
-    val maxOutputTokens: Int = 4096,
-    val timeoutSeconds: Int = 25,
-    val retryCount: Int = 1,
-    val autoScanIntervalSec: Int = 4,
-    val speechLanguageTag: String = "auto"
+    val intervalMs: Long
 ) {
-    val activeModelId: String
-        get() = when (provider) {
-            AiProviderType.FIREBASE_AI_LOGIC -> firebaseModelId
-            AiProviderType.GEMINI_DEVELOPER_API -> developerApiModelId
-        }
+    FAST("fast", "Fast (3s)", 3_000L),
+    NORMAL("normal", "Normal (4s)", 4_000L),
+    BATTERY("battery", "Slow (6s)", 6_000L);
+
+    companion object {
+        fun fromStorageKey(key: String?): ScanSpeed =
+            entries.firstOrNull { it.storageKey.equals(key, ignoreCase = true) } ?: NORMAL
+    }
 }
 
-enum class ConnectionCheckState {
-    NOT_TESTED,
-    TESTING,
-    CONNECTED,
-    FAILED
-}
-
-data class ApiConnectionStatus(
-    val state: ConnectionCheckState = ConnectionCheckState.NOT_TESTED,
-    val message: String = "Not tested yet",
-    val lastSuccessAtMs: Long? = null,
-    val latencyMs: Long? = null,
-    val discoveredModels: List<String> = emptyList(),
-    val modelAvailable: Boolean? = null
+data class EvaSettings(
+    val language: EvaLanguage = EvaLanguage.HINGLISH,
+    val scanSpeed: ScanSpeed = ScanSpeed.NORMAL,
+    val voiceEnabled: Boolean = true,
+    val wakeWordEnabled: Boolean = false
 )
 
-data class AiSystemDiagnostics(
-    val lastRequestStatus: String = "IDLE",
-    val lastErrorMessage: String? = null,
-    val lastActiveModelUsed: String? = null,
-    val lastLatencyMs: Long? = null,
-    val cameraXVersion: String = BuildConfig.CAMERAX_VERSION,
-    val roomVersion: String = BuildConfig.ROOM_VERSION
+object EvaModels {
+    const val PRIMARY_VISION_MODEL = "gemini-2.5-flash"
+    const val FALLBACK_VISION_MODEL = "gemini-2.5-flash-lite"
+    const val TTS_MODEL = "gemini-2.5-flash-preview-tts"
+    const val PRIMARY_TTS_VOICE = "Kore"
+    const val FALLBACK_TTS_VOICE = "Leda"
+}
+
+data class ResolvedModels(
+    val visionPrimary: String = EvaModels.PRIMARY_VISION_MODEL,
+    val visionFallback: String? = EvaModels.FALLBACK_VISION_MODEL,
+    val ttsModel: String? = EvaModels.TTS_MODEL,
+    val verifiedWithListModels: Boolean = false
+)
+
+data class ConversationTurn(
+    val userText: String,
+    val assistantSpeech: String,
+    val timestampMs: Long = System.currentTimeMillis()
 )

@@ -1,1436 +1,713 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.ai.AiCallState
-import com.example.ai.AiProviderType
-import com.example.ai.AiSystemDiagnostics
-import com.example.ai.ApiConnectionStatus
-import com.example.ai.AskEvaMessage
-import com.example.ai.ConnectionCheckState
-import com.example.ai.DeviceActionType
-import com.example.ai.EvaAiClient
+import com.example.ai.ConversationTurn
+import com.example.ai.DetectedObject
 import com.example.ai.EvaAiErrorClassifier
 import com.example.ai.EvaAiRepository
-import com.example.ai.EvaHudResponse
-import com.example.ai.EvaInvalidResponseException
-import com.example.ai.EvaMissingApiKeyException
-import com.example.ai.EvaOfflineException
-import com.example.ai.FirebaseInitManager
-import com.example.ai.FirebaseStatusSnapshot
-import com.example.ai.HudMode
-import com.example.ai.HudVisualState
-import com.example.data.AudioRecordingEntity
-import com.example.data.EvaDatabase
+import com.example.ai.EvaAiResponse
+import com.example.ai.EvaLanguage
+import com.example.ai.EvaScanStatus
+import com.example.ai.EvaSettings
+import com.example.ai.ScanSpeed
 import com.example.data.EvaLocalRepository
-import com.example.data.HudPreferences
-import com.example.data.HudTaskEntity
 import com.example.data.SecureApiKeyStore
-import com.example.data.TelepromptScriptEntity
-import com.example.data.VoiceNoteEntity
-import com.example.data.WeatherDataSource
-import com.example.data.WeatherOutcome
-import com.example.data.WeatherRepository
-import com.example.data.WeatherSnapshot
 import com.example.diagnostics.EvaLogger
 import com.example.hardware.AndroidNetworkMonitor
 import com.example.hardware.CameraFrameHolder
-import com.example.hardware.HudPermissionSnapshot
-import com.example.hardware.NetworkStatusProvider
-import com.example.hardware.SpeechListeningState
-import com.example.ui.components.CameraSensorState
+import com.example.hardware.EvaPermissionSnapshot
+import com.example.hardware.EvaTtsManager
+import com.example.hardware.PermissionHelper
+import com.example.hardware.SpeechWakeWordManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-
-sealed interface HudEffect {
-    data class Speak(val text: String, val languageTag: String = "auto") : HudEffect
-    data object StopSpeaking : HudEffect
-    data class OpenNavigation(val destination: String) : HudEffect
-    data class StartRecording(val label: String) : HudEffect
-    data object StopRecording : HudEffect
-    data object WakePulseHaptic : HudEffect
-}
-
-data class TranslateEntry(
-    val sourceText: String,
-    val translatedText: String,
-    val targetLanguage: String,
-    val fromCamera: Boolean = false,
-    val timestampMs: Long = System.currentTimeMillis()
-)
 
 data class EvaHudUiState(
-    val activeMode: HudMode = HudMode.VISION,
-    val aiState: AiCallState = AiCallState.Idle,
-    val lastResponse: EvaHudResponse? = null,
-    val autoVisionScan: Boolean = false,
-    val wakePulseActive: Boolean = false,
-    val isTtsSpeaking: Boolean = false,
-    val statusBanner: String? = null,
-    val isOnline: Boolean = true,
-    val cameraSensorState: CameraSensorState = CameraSensorState.PERMISSION_REQUIRED,
-    val permissions: HudPermissionSnapshot = HudPermissionSnapshot(),
-    // Settings & Diagnostics state
-    val showSettingsSheet: Boolean = false,
-    val apiConnectionStatus: ApiConnectionStatus = ApiConnectionStatus(),
-    val systemDiagnostics: AiSystemDiagnostics = AiSystemDiagnostics(),
-    // Ask EVA conversation history
-    val askEvaHistory: List<AskEvaMessage> = emptyList(),
-    val showAskHistory: Boolean = false,
-    // Conversate state
-    val transcriptLines: List<String> = emptyList(),
-    val conversationCues: List<String> = emptyList(),
-    val showNotesDrawer: Boolean = false,
-    // Translate state
-    val translateHistory: List<TranslateEntry> = emptyList(),
-    // Teleprompt state
-    val selectedScriptId: Long? = null,
-    val isTelepromptPlaying: Boolean = false,
-    val isGeneratingScript: Boolean = false,
-    // Quick Hub state
-    val weatherState: WeatherSnapshot? = null,
-    val isWeatherLoading: Boolean = false,
-    val weatherError: String? = null,
-    val weatherNeedsLocationPermission: Boolean = false,
-    val lastNavigationDestination: String? = null,
-    val isHudPreviewMode: Boolean = false
+    val hasApiKey: Boolean = false,
+    val maskedApiKey: String? = null,
+    val apiKeyError: String? = null,
+    val isVerifyingApiKey: Boolean = false,
+    val permissions: EvaPermissionSnapshot = EvaPermissionSnapshot(),
+    val settings: EvaSettings = EvaSettings(),
+    val status: EvaScanStatus = EvaScanStatus.NEEDS_KEY,
+    val isAutoScanPaused: Boolean = false,
+    val isBatterySaverPaused: Boolean = false,
+    val isSettingsSheetOpen: Boolean = false,
+    val isListening: Boolean = false,
+    val isSpeaking: Boolean = false,
+    val partialTranscript: String = "",
+    val caption: String = "",
+    val safetyAlert: String? = null,
+    val detectedObjects: List<DetectedObject> = emptyList(),
+    val frameWidth: Int = 0,
+    val frameHeight: Int = 0,
+    val isOnline: Boolean = true
 )
 
-class EvaHudViewModel internal constructor(
-    application: Application,
-    private val aiClient: EvaAiClient,
-    private val localRepository: EvaLocalRepository,
-    private val weatherDataSource: WeatherDataSource,
-    private val networkStatusProvider: NetworkStatusProvider,
-    val secureApiKeyStore: SecureApiKeyStore = SecureApiKeyStore(application.applicationContext)
-) : AndroidViewModel(application) {
+/**
+ * Single-screen ViewModel orchestrating Eva Smart Glasses:
+ * - Continuous scene-change-gated auto-scan (with 60s inactivity battery saver)
+ * - Tap-to-talk voice Q&A with 5-turn conversation memory
+ * - Gemini 2.5 TTS natural voice output with instant user-speech interruption
+ * - Safety hazard alerts with distinctive alert tone
+ * - Single-announcement offline/error handling with exponential backoff
+ */
+class EvaHudViewModel(application: Application) : AndroidViewModel(application) {
 
-    @Suppress("unused")
-    constructor(application: Application) : this(
-        application = application,
-        aiClient = EvaAiRepository(
-            context = application.applicationContext,
-            secureApiKeyStore = SecureApiKeyStore(application.applicationContext)
-        ),
-        localRepository = EvaLocalRepository(
-            context = application.applicationContext,
-            dao = EvaDatabase.getInstance(application.applicationContext).evaDao()
-        ),
-        weatherDataSource = WeatherRepository(application.applicationContext),
-        networkStatusProvider = AndroidNetworkMonitor(application.applicationContext).apply { start() },
-        secureApiKeyStore = SecureApiKeyStore(application.applicationContext)
+    val frameHolder = CameraFrameHolder()
+
+    private val apiKeyStore = SecureApiKeyStore(application)
+    private val localRepository = EvaLocalRepository(application)
+    private val aiRepository = EvaAiRepository(apiKeyStore)
+    private val networkMonitor = AndroidNetworkMonitor(application)
+
+    private val ttsManager = EvaTtsManager(
+        context = application,
+        synthesizeGeminiPcm = { sentence -> aiRepository.synthesizeSpeechPcm(sentence) }
     )
 
-    val cameraFrameHolder = CameraFrameHolder()
-
-    val firebaseStatus: StateFlow<FirebaseStatusSnapshot> = FirebaseInitManager.status
-    val hasSavedApiKey: StateFlow<Boolean> = secureApiKeyStore.hasSavedKey
-    val maskedApiKeyPreview: StateFlow<String?> = secureApiKeyStore.maskedPreview
+    private val speechManager = SpeechWakeWordManager(
+        context = application,
+        onUserStartedTalking = { onUserInterruptSpeech() },
+        onVoiceQueryCaptured = { query -> handleVoiceQuestion(query) },
+        onVoiceError = { message -> handleVoiceInputError(message) }
+    )
 
     private val _uiState = MutableStateFlow(
-        EvaHudUiState(isOnline = networkStatusProvider.isOnline.value)
+        EvaHudUiState(
+            hasApiKey = apiKeyStore.hasSavedKey.value,
+            maskedApiKey = apiKeyStore.maskedPreview.value,
+            permissions = PermissionHelper.snapshot(application),
+            isOnline = networkMonitor.isOnline.value
+        )
     )
     val uiState: StateFlow<EvaHudUiState> = _uiState.asStateFlow()
 
-    private val _effects = MutableSharedFlow<HudEffect>(extraBufferCapacity = 16)
-    val effects: SharedFlow<HudEffect> = _effects.asSharedFlow()
+    private val conversationHistory = ArrayDeque<ConversationTurn>(EvaAiRepository.MAX_CONVERSATION_TURNS)
 
-    val preferences: StateFlow<HudPreferences> = localRepository.preferences.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = HudPreferences()
-    )
+    @Volatile
+    private var isForeground: Boolean = true
 
-    val voiceNotes: StateFlow<List<VoiceNoteEntity>> = localRepository.voiceNotes.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val tasks: StateFlow<List<HudTaskEntity>> = localRepository.tasks.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val scripts: StateFlow<List<TelepromptScriptEntity>> = localRepository.scripts.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val recordings: StateFlow<List<AudioRecordingEntity>> = localRepository.recordings.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    private var autoScanJob: Job? = null
+    @Volatile
     private var activeAiJob: Job? = null
-    private val autoScanInFlight = AtomicBoolean(false)
-    private var lastSubmittedCommand: String? = null
-    private var lastForceCapture: Boolean = false
 
-    // Request deduplication & monotonic sequence guard
-    private val requestIdGen = AtomicLong(0L)
-    private var activeRequestId: Long = 0L
-    private var inFlightSignature: String? = null
-    private var lastCompletedSignature: String? = null
-    private var lastCompletedAtMs: Long = 0L
-
-    // Device action idempotency & cooldown guard
-    private val actionMutex = Mutex()
-    private val executedResponseIds = mutableSetOf<Long>()
-    private var lastActionKey: String? = null
-    private var lastActionAtMs: Long = 0L
+    private var autoScanLoopJob: Job? = null
+    private var lastAnalyzedLuma: ByteArray? = null
+    private var lastSceneActivityAtMs: Long = SystemClock.elapsedRealtime()
+    private var lastSpokenNormalized: String = ""
+    private var lastSpokenRaw: String? = null
+    private var lastAnnouncedErrorKey: String? = null
+    private var consecutiveErrorCount: Int = 0
+    private var nextAllowedScanAtMs: Long = 0L
 
     init {
-        FirebaseInitManager.initializeIfNeeded(application.applicationContext)
+        networkMonitor.start()
+        observeSettings()
+        observeHardwareFlows()
+        recomputeStatus()
+        startAutoScanLoop()
+    }
+
+    private fun observeSettings() {
         viewModelScope.launch {
-            localRepository.ensureStarterScripts()
+            localRepository.settingsFlow.collectLatest { settings ->
+                _uiState.update { it.copy(settings = settings) }
+                speechManager.setLanguage(settings.language)
+                speechManager.setWakeWordEnabled(
+                    enabled = settings.wakeWordEnabled && _uiState.value.permissions.audioGranted && _uiState.value.hasApiKey,
+                    language = settings.language
+                )
+            }
         }
         viewModelScope.launch {
-            scripts.collect { list ->
-                if (_uiState.value.selectedScriptId == null && list.isNotEmpty()) {
-                    _uiState.update { it.copy(selectedScriptId = list.first().id) }
+            apiKeyStore.hasSavedKey.collectLatest { hasKey ->
+                _uiState.update {
+                    it.copy(
+                        hasApiKey = hasKey,
+                        maskedApiKey = apiKeyStore.maskedPreview.value
+                    )
                 }
+                recomputeStatus()
+            }
+        }
+    }
+
+    private fun observeHardwareFlows() {
+        viewModelScope.launch {
+            ttsManager.isSpeaking.collectLatest { speaking ->
+                speechManager.setEvaSpeaking(speaking)
+                _uiState.update { it.copy(isSpeaking = speaking) }
+                recomputeStatus()
             }
         }
         viewModelScope.launch {
-            networkStatusProvider.isOnline.collect { online ->
+            speechManager.isListening.collectLatest { listening ->
+                _uiState.update { it.copy(isListening = listening) }
+                recomputeStatus()
+            }
+        }
+        viewModelScope.launch {
+            speechManager.partialTranscript.collectLatest { partial ->
+                _uiState.update { it.copy(partialTranscript = partial) }
+            }
+        }
+        viewModelScope.launch {
+            networkMonitor.isOnline.collectLatest { online ->
                 _uiState.update { it.copy(isOnline = online) }
+                if (online) {
+                    if (lastAnnouncedErrorKey == ERROR_KEY_OFFLINE) {
+                        lastAnnouncedErrorKey = null
+                    }
+                    consecutiveErrorCount = 0
+                    nextAllowedScanAtMs = 0L
+                } else {
+                    announceOfflineOnce()
+                }
+                recomputeStatus()
             }
         }
+    }
+
+    fun onAppForegroundChanged(foreground: Boolean) {
+        isForeground = foreground
+        speechManager.setForeground(foreground)
+        if (!foreground) {
+            activeAiJob?.cancel()
+            activeAiJob = null
+            ttsManager.stop()
+        } else {
+            refreshPermissions()
+            lastSceneActivityAtMs = SystemClock.elapsedRealtime()
+            val settings = _uiState.value.settings
+            speechManager.setWakeWordEnabled(
+                enabled = settings.wakeWordEnabled && _uiState.value.permissions.audioGranted && _uiState.value.hasApiKey,
+                language = settings.language
+            )
+            recomputeStatus()
+        }
+    }
+
+    fun refreshPermissions() {
+        val snapshot = PermissionHelper.snapshot(getApplication())
+        _uiState.update { it.copy(permissions = snapshot) }
+        val settings = _uiState.value.settings
+        speechManager.setWakeWordEnabled(
+            enabled = settings.wakeWordEnabled && snapshot.audioGranted && _uiState.value.hasApiKey,
+            language = settings.language
+        )
+        recomputeStatus()
+    }
+
+    fun saveApiKey(rawKey: String) {
+        val cleaned = rawKey.trim()
+        val saveResult = apiKeyStore.saveApiKey(cleaned)
+        if (saveResult.isFailure) {
+            _uiState.update {
+                it.copy(
+                    apiKeyError = saveResult.exceptionOrNull()?.message ?: "Please paste a valid Gemini API key."
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                hasApiKey = true,
+                maskedApiKey = apiKeyStore.maskedPreview.value,
+                apiKeyError = null,
+                isVerifyingApiKey = true
+            )
+        }
+        lastAnnouncedErrorKey = null
+        consecutiveErrorCount = 0
+        nextAllowedScanAtMs = 0L
+        lastAnalyzedLuma = null
+        lastSceneActivityAtMs = SystemClock.elapsedRealtime()
+
+        // Verify key & cache ListModels asynchronously
         viewModelScope.launch {
-            preferences.collect { prefs ->
-                val ts = prefs.lastApiConnectionSuccessMs
-                if (ts != null && _uiState.value.apiConnectionStatus.lastSuccessAtMs == null) {
-                    _uiState.update { state ->
+            val verify = aiRepository.verifyApiKeyAndResolveModels(cleaned)
+            _uiState.update { state ->
+                if (verify.isSuccess) {
+                    state.copy(isVerifyingApiKey = false, apiKeyError = null)
+                } else {
+                    val err = verify.exceptionOrNull()
+                    if (err != null && EvaAiErrorClassifier.isKeyOrAuthError(err)) {
                         state.copy(
-                            apiConnectionStatus = state.apiConnectionStatus.copy(lastSuccessAtMs = ts)
+                            isVerifyingApiKey = false,
+                            apiKeyError = "API key rejected by Gemini. Please check and re-paste."
                         )
+                    } else {
+                        // Offline or transient network issue — keep saved key and retry later
+                        state.copy(isVerifyingApiKey = false, apiKeyError = null)
                     }
                 }
             }
+            recomputeStatus()
         }
     }
 
-    override fun onCleared() {
-        super.onCleared()
-        (networkStatusProvider as? AndroidNetworkMonitor)?.stop()
-    }
-
-    fun computeVisualState(speechState: SpeechListeningState): HudVisualState {
-        val state = _uiState.value
-        return when {
-            !state.isOnline -> HudVisualState.OFFLINE
-            state.aiState is AiCallState.Error -> HudVisualState.ERROR
-            state.aiState is AiCallState.Loading && (state.aiState as AiCallState.Loading).isVisionScan ->
-                HudVisualState.SCANNING
-            state.aiState is AiCallState.Loading -> HudVisualState.THINKING
-            state.isTtsSpeaking -> HudVisualState.SPEAKING
-            state.wakePulseActive ||
-                speechState == SpeechListeningState.DIRECT_COMMAND ||
-                speechState == SpeechListeningState.WAKE_ARMED -> HudVisualState.LISTENING
-            else -> HudVisualState.SPEAKING
-        }
-    }
-
-    fun setTtsSpeaking(speaking: Boolean) {
-        _uiState.update { it.copy(isTtsSpeaking = speaking) }
-    }
-
-    fun stopAiAndVoice() {
-        val hadActiveJob = activeAiJob?.isActive == true
-        activeRequestId = requestIdGen.incrementAndGet()
+    fun clearApiKey() {
         activeAiJob?.cancel()
         activeAiJob = null
-        inFlightSignature = null
-        autoScanInFlight.set(false)
-        _effects.tryEmit(HudEffect.StopSpeaking)
-        _uiState.update { state ->
-            state.copy(
-                aiState = if (hadActiveJob) AiCallState.Idle else state.aiState,
-                isTtsSpeaking = false,
-                statusBanner = if (hadActiveJob) "RESPONSE STOPPED" else state.statusBanner
-            )
-        }
-        EvaLogger.info("AI", "stopped_by_user", "hadJob" to hadActiveJob)
-    }
-
-    fun updatePermissions(snapshot: HudPermissionSnapshot) {
-        val prev = _uiState.value.permissions
-        _uiState.update { it.copy(permissions = snapshot) }
-        if (prev.hasCamera && !snapshot.hasCamera) {
-            EvaLogger.warn("PERM", "camera_permission_revoked")
-            stopAutoVisionScan()
-            _uiState.update { it.copy(statusBanner = "CAMERA ACCESS REVOKED") }
-        }
-        if (prev.hasMicrophone && !snapshot.hasMicrophone) {
-            EvaLogger.warn("PERM", "mic_permission_revoked")
-            _uiState.update { it.copy(statusBanner = "MICROPHONE ACCESS REVOKED") }
-        }
-        if (!prev.hasLocation && snapshot.hasLocation && _uiState.value.activeMode == HudMode.HUB) {
-            refreshWeather()
-        }
-    }
-
-    fun updateCameraSensorState(state: CameraSensorState) {
-        _uiState.update { it.copy(cameraSensorState = state) }
-    }
-
-    fun refreshConnectivity() {
-        val online = networkStatusProvider.refreshNow()
-        _uiState.update { it.copy(isOnline = online) }
-    }
-
-    fun selectMode(mode: HudMode) {
+        ttsManager.stop()
+        speechManager.cancelListening()
+        apiKeyStore.clearApiKey()
+        conversationHistory.clear()
+        lastAnalyzedLuma = null
+        lastSpokenNormalized = ""
+        lastSpokenRaw = null
         _uiState.update {
             it.copy(
-                activeMode = mode,
-                showNotesDrawer = false,
-                statusBanner = null
+                hasApiKey = false,
+                maskedApiKey = null,
+                apiKeyError = null,
+                detectedObjects = emptyList(),
+                caption = "",
+                safetyAlert = null,
+                isSettingsSheetOpen = false
             )
         }
-        if (mode == HudMode.HUB && _uiState.value.weatherState == null && !_uiState.value.isWeatherLoading) {
-            refreshWeather()
+        recomputeStatus()
+    }
+
+    // --- Gesture handlers ---
+
+    /**
+     * Single tap on screen: interrupt Eva and start push-to-talk voice question (or cancel if listening).
+     */
+    fun onScreenTap() {
+        val state = _uiState.value
+        if (!state.hasApiKey || state.isSettingsSheetOpen) return
+
+        // Wake up from battery saver immediately
+        if (state.isBatterySaverPaused) {
+            lastSceneActivityAtMs = SystemClock.elapsedRealtime()
+            _uiState.update { it.copy(isBatterySaverPaused = false) }
         }
-    }
 
-    fun openSettings() {
-        _uiState.update { it.copy(showSettingsSheet = true) }
-    }
-
-    fun toggleHudPreviewMode(preview: Boolean? = null) {
-        _uiState.update { it.copy(isHudPreviewMode = preview ?: !it.isHudPreviewMode) }
-    }
-
-    fun closeSettings() {
-        _uiState.update { it.copy(showSettingsSheet = false) }
-    }
-
-    fun toggleAskHistory(show: Boolean? = null) {
-        _uiState.update { it.copy(showAskHistory = show ?: !it.showAskHistory) }
-    }
-
-    fun clearAskHistory() {
-        _uiState.update { it.copy(askEvaHistory = emptyList(), statusBanner = "CONVERSATION CLEARED") }
-    }
-
-    fun onWakeWordDetected() {
-        _effects.tryEmit(HudEffect.WakePulseHaptic)
-        viewModelScope.launch {
-            _uiState.update { it.copy(wakePulseActive = true, statusBanner = "EVA LISTENING…") }
-            delay(2_200L)
-            _uiState.update { it.copy(wakePulseActive = false) }
+        if (state.isListening) {
+            speechManager.cancelListening()
+            return
         }
-    }
 
-    fun onContinuousSpeechCaptured(line: String) {
-        val cleaned = line.trim()
-        if (cleaned.isEmpty()) return
+        onUserInterruptSpeech()
 
-        when (_uiState.value.activeMode) {
-            HudMode.CONVERSATE -> {
-                _uiState.update { state ->
-                    if (state.transcriptLines.lastOrNull() == cleaned) state
-                    else state.copy(transcriptLines = (state.transcriptLines + cleaned).takeLast(14))
-                }
+        if (!state.permissions.audioGranted) {
+            val msg = when (state.settings.language) {
+                EvaLanguage.ENGLISH -> "Allow microphone to ask Eva"
+                EvaLanguage.HINDI -> "सवाल पूछने के लिए माइक की अनुमति दें"
+                EvaLanguage.HINGLISH -> "Sawal poochne ke liye mic allow karein"
             }
-            HudMode.TRANSLATE -> {
-                translateUtterance(cleaned)
-            }
-            else -> {
-                _uiState.update { state ->
-                    if (state.transcriptLines.lastOrNull() == cleaned) state
-                    else state.copy(transcriptLines = (state.transcriptLines + cleaned).takeLast(14))
-                }
-            }
+            _uiState.update { it.copy(caption = msg) }
+            return
         }
+
+        speechManager.startPushToTalk(state.settings.language)
     }
 
     /**
-     * Primary entry point for "Hey Eva <command>", Manual Scan, or Ask EVA text/voice queries.
-     * Enforces single-flight safety, offline fast-fail, camera availability checks, and Ask EVA history tracking.
+     * Long-press on screen: pause or resume continuous auto-scan.
      */
-    fun submitEvaCommand(
-        rawCommand: String,
-        forceCaptureCamera: Boolean = false,
-        allowDuplicate: Boolean = false,
-        recordInChat: Boolean = true,
-        isAutoScan: Boolean = false
-    ) {
-        val command = rawCommand.trim()
-        if (command.isEmpty()) return
+    fun onScreenLongPress() {
+        val state = _uiState.value
+        if (!state.hasApiKey || state.isSettingsSheetOpen) return
 
-        val currentMode = _uiState.value.activeMode
-        val signature = command.lowercase()
-        val now = System.currentTimeMillis()
-
-        if (!allowDuplicate) {
-            if (inFlightSignature == signature && activeAiJob?.isActive == true) {
-                EvaLogger.info("AI", "suppressed_duplicate_inflight", "mode" to currentMode.apiName)
-                return
-            }
-            if (lastCompletedSignature == signature && (now - lastCompletedAtMs) < 2_500L) {
-                EvaLogger.info("AI", "suppressed_duplicate_cooldown", "mode" to currentMode.apiName)
-                return
-            }
-        }
-
-        lastSubmittedCommand = command
-        lastForceCapture = forceCaptureCamera
-
-        if (!networkStatusProvider.refreshNow()) {
-            EvaLogger.info("AI", "blocked_offline", "mode" to currentMode.apiName)
-            val msg = "Offline: No internet connection. Notes, Tasks, Teleprompter, and Audio Recorder still work locally."
-            _uiState.update {
-                it.copy(
-                    isOnline = false,
-                    aiState = AiCallState.Error(message = msg, isOffline = true),
-                    systemDiagnostics = it.systemDiagnostics.copy(
-                        lastRequestStatus = "OFFLINE",
-                        lastErrorMessage = msg
-                    )
-                )
-            }
-            return
-        }
-
-        val lower = command.lowercase()
-        val explicitlyVisual = forceCaptureCamera ||
-            listOf(
-                "what is", "identify", "scan", "look", "see", "front of me",
-                "kya hai", "dekho", "read visible", "describe scene", "in front", "camera"
-            ).any { it in lower }
-
-        val wantsCamera = explicitlyVisual || currentMode == HudMode.VISION
-
-        // Explicit camera check if user requested an optics scan while camera access is unavailable
-        if (forceCaptureCamera && !_uiState.value.permissions.hasCamera) {
-            val msg = "Camera permission is required for Vision scanning. Tap Enable Camera to continue."
-            _uiState.update {
-                it.copy(
-                    aiState = AiCallState.Error(msg),
-                    systemDiagnostics = it.systemDiagnostics.copy(
-                        lastRequestStatus = "CAMERA_PERMISSION_REQUIRED",
-                        lastErrorMessage = msg
-                    )
-                )
-            }
-            if (isAutoScan) stopAutoVisionScan()
-            return
-        }
-
-        if (explicitlyVisual && !_uiState.value.permissions.hasCamera && !isAutoScan) {
-            val guideMsg = "Camera access is disabled. Grant Camera permission so I can inspect what is in front of you."
-            if (recordInChat) {
-                appendAskEvaExchange(
-                    userText = command,
-                    attachedCamera = false,
-                    assistantText = guideMsg,
-                    response = null,
-                    isError = true
-                )
+        val nowPaused = !state.isAutoScanPaused
+        if (nowPaused) {
+            activeAiJob?.cancel()
+            activeAiJob = null
+            ttsManager.stop()
+            val caption = when (state.settings.language) {
+                EvaLanguage.ENGLISH -> "Auto-scan paused"
+                EvaLanguage.HINDI -> "ऑटो-स्कैन रुका हुआ है"
+                EvaLanguage.HINGLISH -> "Auto-scan paused"
             }
             _uiState.update {
                 it.copy(
-                    aiState = AiCallState.Error(guideMsg),
-                    statusBanner = "ENABLE CAMERA TO INSPECT SCENE"
+                    isAutoScanPaused = true,
+                    isBatterySaverPaused = false,
+                    caption = caption
                 )
             }
-            return
-        }
-
-        val requestId = requestIdGen.incrementAndGet()
-        activeRequestId = requestId
-        inFlightSignature = signature
-
-        val activeConfig = preferences.value.aiConfig
-        val effectiveConfig = if (
-            isAutoScan && activeConfig.provider == AiProviderType.FIREBASE_AI_LOGIC
-        ) {
-            activeConfig.copy(firebaseModelId = "gemini-3.5-flash-lite")
         } else {
-            activeConfig
+            lastSceneActivityAtMs = SystemClock.elapsedRealtime()
+            lastAnalyzedLuma = null
+            nextAllowedScanAtMs = 0L
+            val caption = when (state.settings.language) {
+                EvaLanguage.ENGLISH -> "Auto-scan resumed"
+                EvaLanguage.HINDI -> "ऑटो-स्कैन शुरू"
+                EvaLanguage.HINGLISH -> "Auto-scan chalu"
+            }
+            _uiState.update {
+                it.copy(
+                    isAutoScanPaused = false,
+                    isBatterySaverPaused = false,
+                    caption = caption
+                )
+            }
         }
-        val startedAt = System.currentTimeMillis()
+        recomputeStatus()
+    }
 
+    fun openSettingsSheet() {
+        _uiState.update { it.copy(isSettingsSheetOpen = true) }
+    }
+
+    fun closeSettingsSheet() {
+        _uiState.update { it.copy(isSettingsSheetOpen = false) }
+    }
+
+    fun updateLanguage(language: EvaLanguage) {
+        viewModelScope.launch { localRepository.setLanguage(language) }
+    }
+
+    fun updateScanSpeed(speed: ScanSpeed) {
+        viewModelScope.launch { localRepository.setScanSpeed(speed) }
+    }
+
+    fun updateVoiceEnabled(enabled: Boolean) {
+        if (!enabled) ttsManager.stop()
+        viewModelScope.launch { localRepository.setVoiceEnabled(enabled) }
+    }
+
+    fun updateWakeWordEnabled(enabled: Boolean) {
+        viewModelScope.launch { localRepository.setWakeWordEnabled(enabled) }
+    }
+
+    private fun onUserInterruptSpeech() {
+        ttsManager.stop()
+        // Cancel any in-flight auto-scan so voice query gets immediate priority
         activeAiJob?.cancel()
+        activeAiJob = null
+        recomputeStatus()
+    }
+
+    private fun handleVoiceInputError(message: String) {
+        _uiState.update { it.copy(caption = message) }
+        recomputeStatus()
+    }
+
+    private fun handleVoiceQuestion(question: String) {
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return
+
+        val state = _uiState.value
+        if (!state.hasApiKey) return
+
+        if (!networkMonitor.refreshNow()) {
+            announceOfflineOnce()
+            return
+        }
+
+        // Cancel stale request and stop any speech
+        activeAiJob?.cancel()
+        ttsManager.stop()
+        lastSceneActivityAtMs = SystemClock.elapsedRealtime()
+        _uiState.update {
+            it.copy(
+                isBatterySaverPaused = false,
+                status = EvaScanStatus.THINKING,
+                caption = trimmed.take(48)
+            )
+        }
+
+        val capturedFrame = frameHolder.snapshotLatestFrame()
+        val historySnapshot = conversationHistory.toList()
+        val language = state.settings.language
+
         activeAiJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    aiState = AiCallState.Loading(
-                        statusLabel = if (wantsCamera) "SCANNING OPTICS…" else "EVA THINKING…",
-                        isVisionScan = wantsCamera
-                    ),
-                    statusBanner = null
-                )
-            }
             try {
-                val captureStart = System.currentTimeMillis()
-                val frame = if (wantsCamera) cameraFrameHolder.captureDownscaledFrame() else null
-                val captureMs = System.currentTimeMillis() - captureStart
-                if (wantsCamera) {
-                    EvaLogger.info(
-                        "CAM",
-                        "frame_capture_done",
-                        "captureMs" to captureMs,
-                        "hasFrame" to (frame != null),
-                        "w" to (frame?.width ?: 0),
-                        "h" to (frame?.height ?: 0)
-                    )
-                }
-
-                if (forceCaptureCamera && frame == null) {
-                    val noFrameMsg = if (_uiState.value.cameraSensorState == CameraSensorState.UNAVAILABLE) {
-                        "Camera sensor is unavailable on this device. Visual scanning requires a live camera feed."
-                    } else {
-                        "Camera frame is not ready yet. Keep the rear camera open and retry scan."
-                    }
-                    if (recordInChat && !isAutoScan) {
-                        appendAskEvaExchange(command, attachedCamera = false, assistantText = noFrameMsg, response = null, isError = true)
-                    }
-                    _uiState.update {
-                        it.copy(
-                            aiState = AiCallState.Error(noFrameMsg),
-                            systemDiagnostics = it.systemDiagnostics.copy(
-                                lastRequestStatus = "EMPTY_CAMERA_FRAME",
-                                lastErrorMessage = noFrameMsg
-                            )
-                        )
-                    }
-                    return@launch
-                }
-
-                val contextInfo = buildModeContext(currentMode)
-                val response = aiClient.queryEvaHud(
-                    userPrompt = command,
-                    activeMode = currentMode,
-                    cameraFrame = frame,
-                    extraContext = contextInfo,
-                    config = effectiveConfig
+                val result = aiRepository.askVoiceQuestion(
+                    question = trimmed,
+                    jpegBytes = capturedFrame?.jpegBytes,
+                    language = language,
+                    history = historySnapshot
                 )
-                if (requestId != activeRequestId) return@launch
-
-                val elapsed = System.currentTimeMillis() - startedAt
-                lastCompletedSignature = signature
-                lastCompletedAtMs = System.currentTimeMillis()
-
-                _uiState.update { state ->
-                    state.copy(
-                        systemDiagnostics = state.systemDiagnostics.copy(
-                            lastRequestStatus = "SUCCESS (${effectiveConfig.provider.displayName})",
-                            lastErrorMessage = null,
-                            lastActiveModelUsed = effectiveConfig.activeModelId,
-                            lastLatencyMs = elapsed
+                result.fold(
+                    onSuccess = { response ->
+                        onAiSuccess(
+                            response = response,
+                            frameWidth = capturedFrame?.width ?: _uiState.value.frameWidth,
+                            frameHeight = capturedFrame?.height ?: _uiState.value.frameHeight,
+                            isVoiceAnswer = true,
+                            userQuestion = trimmed
                         )
-                    )
-                }
-
-                if (recordInChat && !isAutoScan) {
-                    val replySummary = response.spokenReply.ifBlank {
-                        response.hudLines.joinToString(" · ")
+                    },
+                    onFailure = { err ->
+                        onAiFailure(err, isVoiceAnswer = true)
                     }
-                    appendAskEvaExchange(
-                        userText = command,
-                        attachedCamera = frame != null,
-                        assistantText = replySummary,
-                        response = response,
-                        isError = false
-                    )
-                }
-
-                applyEvaResponse(response, rawUserCommand = command, languageTag = activeConfig.speechLanguageTag)
-            } catch (e: TimeoutCancellationException) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "request_timeout", "mode" to currentMode.apiName, throwable = e)
-                val msg = EvaAiErrorClassifier.formatUserErrorMessage(e)
-                handleAiFailure(msg, command, recordInChat && !isAutoScan, isAutoScan, e)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: EvaOfflineException) {
-                if (requestId != activeRequestId) return@launch
-                val msg = e.message ?: "Offline."
-                handleAiFailure(msg, command, recordInChat && !isAutoScan, isAutoScan, e, isOffline = true)
-            } catch (e: EvaInvalidResponseException) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "invalid_json_response", "mode" to currentMode.apiName, throwable = e)
-                val msg = e.message ?: "Eva received an unreadable response."
-                handleAiFailure(msg, command, recordInChat && !isAutoScan, isAutoScan, e)
-            } catch (e: Exception) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "query_failed", "mode" to currentMode.apiName, throwable = e)
-                val msg = EvaAiErrorClassifier.formatUserErrorMessage(e)
-                handleAiFailure(msg, command, recordInChat && !isAutoScan, isAutoScan, e)
+                )
+            } catch (_: CancellationException) {
+                // Superseded by newer gesture or lifecycle pause
             } finally {
-                if (requestId == activeRequestId) {
-                    inFlightSignature = null
+                if (activeAiJob === coroutineContext[Job]) {
+                    activeAiJob = null
                 }
-                if (isAutoScan) {
-                    autoScanInFlight.set(false)
-                }
+                recomputeStatus()
             }
         }
     }
 
-    private fun handleAiFailure(
-        message: String,
-        command: String,
-        recordInChat: Boolean,
-        isAutoScan: Boolean,
-        throwable: Throwable,
-        isOffline: Boolean = false
-    ) {
-        if (recordInChat) {
-            appendAskEvaExchange(
-                userText = command,
-                attachedCamera = false,
-                assistantText = message,
-                response = null,
-                isError = true
-            )
-        }
-        _uiState.update { state ->
-            state.copy(
-                aiState = AiCallState.Error(message = message, isOffline = isOffline),
-                systemDiagnostics = state.systemDiagnostics.copy(
-                    lastRequestStatus = "FAILED (${throwable::class.java.simpleName})",
-                    lastErrorMessage = message
-                )
-            )
-        }
-        if (isAutoScan && EvaAiErrorClassifier.isFatalAuthOrConfigFailure(throwable)) {
-            EvaLogger.warn("VISION", "stopping_autoscan_on_fatal_config_error")
-            stopAutoVisionScan()
-        }
-    }
-
-    private fun appendAskEvaExchange(
-        userText: String,
-        attachedCamera: Boolean,
-        assistantText: String,
-        response: EvaHudResponse?,
-        isError: Boolean
-    ) {
-        _uiState.update { state ->
-            val next = (state.askEvaHistory +
-                AskEvaMessage(isUser = true, text = userText, attachedCamera = attachedCamera) +
-                AskEvaMessage(isUser = false, text = assistantText, structuredResponse = response, isError = isError)
-                ).takeLast(20)
-            state.copy(askEvaHistory = next)
-        }
-    }
-
-    fun retryLastCommand() {
-        val cmd = lastSubmittedCommand
-        if (!cmd.isNullOrBlank()) {
-            submitEvaCommand(cmd, forceCaptureCamera = lastForceCapture, allowDuplicate = true)
-        } else {
-            scanCurrentScene()
-        }
-    }
-
-    fun scanCurrentScene() {
-        submitEvaCommand(
-            rawCommand = "Analyze the camera view carefully. Identify the main object, any other visible objects, factual description, position in frame, any legible visible text, overall scene, and bounding box [ymin, xmin, ymax, xmax].",
-            forceCaptureCamera = true,
-            allowDuplicate = true,
-            recordInChat = false,
-            isAutoScan = false
-        )
-    }
-
-    fun toggleAutoVisionScan() {
-        if (_uiState.value.autoVisionScan) {
-            stopAutoVisionScan()
-            return
-        }
-        if (!_uiState.value.permissions.hasCamera) {
-            _uiState.update {
-                it.copy(
-                    statusBanner = "GRANT CAMERA FOR AUTO SCAN",
-                    aiState = AiCallState.Error("Camera permission required for Auto Scan.")
-                )
-            }
-            return
-        }
-        if (_uiState.value.cameraSensorState == CameraSensorState.UNAVAILABLE) {
-            _uiState.update {
-                it.copy(
-                    statusBanner = "CAMERA UNAVAILABLE FOR AUTO SCAN",
-                    aiState = AiCallState.Error("Camera hardware unavailable on this device.")
-                )
-            }
-            return
-        }
-        val activeConfig = preferences.value.aiConfig
-        if (activeConfig.provider == AiProviderType.GEMINI_DEVELOPER_API && !secureApiKeyStore.hasSavedKey.value) {
-            _uiState.update {
-                it.copy(
-                    statusBanner = "API KEY REQUIRED FOR AUTO SCAN",
-                    aiState = AiCallState.Error(EvaMissingApiKeyException().message!!)
-                )
-            }
-            return
-        }
-
-        _uiState.update { it.copy(autoVisionScan = true, statusBanner = "AUTO SCAN ACTIVE (${activeConfig.autoScanIntervalSec}S)") }
-        autoScanJob?.cancel()
-        autoScanJob = viewModelScope.launch {
-            while (isActive && _uiState.value.autoVisionScan) {
-                val intervalMs = (preferences.value.aiConfig.autoScanIntervalSec.coerceIn(3, 10)) * 1000L
-                val canRun = _uiState.value.activeMode == HudMode.VISION &&
-                    _uiState.value.permissions.hasCamera &&
-                    _uiState.value.cameraSensorState == CameraSensorState.ACTIVE &&
-                    _uiState.value.aiState !is AiCallState.Loading &&
-                    activeAiJob?.isActive != true &&
-                    networkStatusProvider.refreshNow() &&
-                    autoScanInFlight.compareAndSet(false, true)
-
-                if (canRun) {
-                    submitEvaCommand(
-                        rawCommand = "Identify the primary object, concise description, position, any visible text, and scene with bounding box.",
-                        forceCaptureCamera = true,
-                        allowDuplicate = true,
-                        recordInChat = false,
-                        isAutoScan = true
-                    )
-                    // Wait until single-flight AI job finishes before starting interval countdown
-                    activeAiJob?.join()
-                    autoScanInFlight.set(false)
+    private fun startAutoScanLoop() {
+        autoScanLoopJob?.cancel()
+        autoScanLoopJob = viewModelScope.launch {
+            // Brief warm-up delay so CameraX produces its first frame
+            delay(1_200L)
+            while (isActive) {
+                val intervalMs = _uiState.value.settings.scanSpeed.intervalMs
+                runCatching {
+                    maybeRunAutoScanCycle()
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    EvaLogger.warn("SCAN", "loop_cycle_error", throwable = err)
                 }
                 delay(intervalMs)
             }
         }
     }
 
-    fun stopAutoVisionScan() {
-        autoScanJob?.cancel()
-        autoScanJob = null
-        autoScanInFlight.set(false)
-        _uiState.update { it.copy(autoVisionScan = false) }
+    private suspend fun maybeRunAutoScanCycle() {
+        val state = _uiState.value
+        if (!isForeground || !state.hasApiKey || !state.permissions.cameraGranted) return
+        if (state.isAutoScanPaused || state.isSettingsSheetOpen) return
+        if (state.isListening || state.isSpeaking) return
+        if (activeAiJob?.isActive == true) return
+
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextAllowedScanAtMs) return
+
+        val frame = frameHolder.snapshotLatestFrame() ?: return
+        val sceneDiff = CameraFrameHolder.computeSceneDifference(lastAnalyzedLuma, frame.lumaFingerprint)
+
+        // Battery saver: after 60 seconds of no noticeable scene change, auto-pause network scanning
+        if (state.isBatterySaverPaused) {
+            // Wake automatically if the user moves the camera noticeably
+            if (sceneDiff >= CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD * 1.4f) {
+                lastSceneActivityAtMs = now
+                _uiState.update { it.copy(isBatterySaverPaused = false) }
+            } else {
+                return
+            }
+        } else if (lastAnalyzedLuma != null && sceneDiff < CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD) {
+            if ((now - lastSceneActivityAtMs) >= BATTERY_SAVER_IDLE_MS) {
+                val msg = when (state.settings.language) {
+                    EvaLanguage.ENGLISH -> "Battery saver paused — move or tap"
+                    EvaLanguage.HINDI -> "बैटरी सेवर चालू — टैप करें"
+                    EvaLanguage.HINGLISH -> "Battery saver paused — tap karein"
+                }
+                _uiState.update {
+                    it.copy(
+                        isBatterySaverPaused = true,
+                        status = EvaScanStatus.BATTERY_SAVER,
+                        caption = msg
+                    )
+                }
+                EvaLogger.info("SCAN", "battery_saver_paused")
+            }
+            return
+        }
+
+        // Scene changed noticeably (or first scan)
+        lastSceneActivityAtMs = now
+
+        if (!networkMonitor.refreshNow()) {
+            announceOfflineOnce()
+            return
+        }
+
+        _uiState.update { it.copy(status = EvaScanStatus.THINKING) }
+        val language = state.settings.language
+
+        val job = viewModelScope.launch {
+            try {
+                val result = aiRepository.analyzeAutoScan(
+                    jpegBytes = frame.jpegBytes,
+                    language = language,
+                    lastSpokenSentence = lastSpokenRaw
+                )
+                result.fold(
+                    onSuccess = { response ->
+                        lastAnalyzedLuma = frame.lumaFingerprint
+                        onAiSuccess(
+                            response = response,
+                            frameWidth = frame.width,
+                            frameHeight = frame.height,
+                            isVoiceAnswer = false,
+                            userQuestion = null
+                        )
+                    },
+                    onFailure = { err ->
+                        onAiFailure(err, isVoiceAnswer = false)
+                    }
+                )
+            } catch (_: CancellationException) {
+                // Cancelled cleanly
+            } finally {
+                if (activeAiJob === coroutineContext[Job]) {
+                    activeAiJob = null
+                }
+                recomputeStatus()
+            }
+        }
+        activeAiJob = job
+        job.join()
     }
 
-    fun clearHudProjection() {
-        _uiState.update {
-            it.copy(
-                aiState = AiCallState.Idle,
-                lastResponse = null,
-                statusBanner = "HUD CLEARED"
+    private fun onAiSuccess(
+        response: EvaAiResponse,
+        frameWidth: Int,
+        frameHeight: Int,
+        isVoiceAnswer: Boolean,
+        userQuestion: String?
+    ) {
+        consecutiveErrorCount = 0
+        nextAllowedScanAtMs = 0L
+        lastAnnouncedErrorKey = null
+
+        val safety = response.safetyAlert
+        val effectiveSpeech = when {
+            !safety.isNullOrBlank() && response.speech.isBlank() -> safety
+            !safety.isNullOrBlank() && !response.speech.contains(safety, ignoreCase = true) ->
+                "$safety. ${response.speech}"
+            else -> response.speech
+        }
+
+        if (isVoiceAnswer && !userQuestion.isNullOrBlank() && effectiveSpeech.isNotBlank()) {
+            if (conversationHistory.size >= EvaAiRepository.MAX_CONVERSATION_TURNS) {
+                conversationHistory.removeFirst()
+            }
+            conversationHistory.addLast(
+                ConversationTurn(
+                    userText = userQuestion,
+                    assistantSpeech = effectiveSpeech
+                )
             )
         }
-    }
 
-    // --- Settings & API Configuration ---
-
-    fun setAiProvider(provider: AiProviderType) {
-        viewModelScope.launch {
-            localRepository.setAiProvider(provider)
-            _uiState.update { state ->
-                state.copy(
-                    apiConnectionStatus = ApiConnectionStatus(
-                        state = ConnectionCheckState.NOT_TESTED,
-                        message = "Provider switched to ${provider.displayName}. Tap Test Connection.",
-                        lastSuccessAtMs = state.apiConnectionStatus.lastSuccessAtMs
-                    )
-                )
-            }
-        }
-    }
-
-    fun setModelForProvider(provider: AiProviderType, modelId: String) {
-        viewModelScope.launch { localRepository.setModelForProvider(provider, modelId) }
-    }
-
-    fun setTemperature(temp: Float) {
-        viewModelScope.launch { localRepository.setTemperature(temp) }
-    }
-
-    fun setMaxOutputTokens(tokens: Int) {
-        viewModelScope.launch { localRepository.setMaxOutputTokens(tokens) }
-    }
-
-    fun setTimeoutSeconds(seconds: Int) {
-        viewModelScope.launch { localRepository.setTimeoutSeconds(seconds) }
-    }
-
-    fun setRetryCount(retries: Int) {
-        viewModelScope.launch { localRepository.setRetryCount(retries) }
-    }
-
-    fun setAutoScanIntervalSec(seconds: Int) {
-        viewModelScope.launch { localRepository.setAutoScanIntervalSec(seconds) }
-    }
-
-    fun setSpeechLanguageTag(tag: String) {
-        viewModelScope.launch { localRepository.setSpeechLanguageTag(tag) }
-    }
-
-    fun saveDeveloperApiKey(rawKey: String): Result<Unit> {
-        val result = secureApiKeyStore.saveApiKey(rawKey)
-        if (result.isSuccess) {
-            _uiState.update { state ->
-                state.copy(
-                    statusBanner = "API KEY SAVED SECURELY",
-                    apiConnectionStatus = ApiConnectionStatus(
-                        state = ConnectionCheckState.NOT_TESTED,
-                        message = "Key saved via Keystore. Tap Test API Connection to verify.",
-                        lastSuccessAtMs = state.apiConnectionStatus.lastSuccessAtMs
-                    )
-                )
-            }
-        } else {
-            val err = result.exceptionOrNull()?.message ?: "Invalid API key."
-            _uiState.update { state ->
-                state.copy(
-                    apiConnectionStatus = state.apiConnectionStatus.copy(
-                        state = ConnectionCheckState.FAILED,
-                        message = err
-                    )
-                )
-            }
-        }
-        return result
-    }
-
-    fun removeDeveloperApiKey() {
-        secureApiKeyStore.clearApiKey()
         _uiState.update { state ->
             state.copy(
-                statusBanner = "API KEY REMOVED",
-                apiConnectionStatus = ApiConnectionStatus(
-                    state = ConnectionCheckState.NOT_TESTED,
-                    message = "Stored Gemini Developer API key removed."
-                )
+                detectedObjects = response.objects,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                caption = response.caption.ifBlank { state.caption },
+                safetyAlert = safety,
+                apiKeyError = null
             )
         }
+
+        val state = _uiState.value
+        val normalizedSpeech = normalizeSpeechForDedup(effectiveSpeech)
+        val shouldSpeak = state.settings.voiceEnabled &&
+            effectiveSpeech.isNotBlank() &&
+            (isVoiceAnswer || !safety.isNullOrBlank() || normalizedSpeech != lastSpokenNormalized)
+
+        if (shouldSpeak) {
+            lastSpokenNormalized = normalizedSpeech
+            lastSpokenRaw = effectiveSpeech
+            ttsManager.speak(
+                text = effectiveSpeech,
+                language = state.settings.language,
+                playAlertToneFirst = !safety.isNullOrBlank()
+            )
+        } else if (!safety.isNullOrBlank()) {
+            ttsManager.playSafetyAlertTone()
+        }
     }
 
-    fun clearAllApiConfiguration() {
-        secureApiKeyStore.clearApiKey()
-        viewModelScope.launch {
-            localRepository.resetAiConfiguration()
-            _uiState.update {
-                it.copy(
-                    statusBanner = "AI SETTINGS RESET",
-                    apiConnectionStatus = ApiConnectionStatus(
-                        state = ConnectionCheckState.NOT_TESTED,
-                        message = "Configuration reset to Firebase AI Logic defaults."
-                    ),
-                    systemDiagnostics = AiSystemDiagnostics()
-                )
+    private fun onAiFailure(throwable: Throwable, isVoiceAnswer: Boolean) {
+        consecutiveErrorCount = (consecutiveErrorCount + 1).coerceAtMost(6)
+        val backoffMs = (BASE_ERROR_BACKOFF_MS * (1L shl (consecutiveErrorCount - 1)))
+            .coerceAtMost(MAX_ERROR_BACKOFF_MS)
+        nextAllowedScanAtMs = SystemClock.elapsedRealtime() + backoffMs
+
+        val language = _uiState.value.settings.language
+        val (caption, spoken) = EvaAiErrorClassifier.toFriendlyMessage(throwable, language)
+        val errorKey = throwable::class.java.simpleName + ":" + EvaAiErrorClassifier.isKeyOrAuthError(throwable)
+
+        _uiState.update { state ->
+            state.copy(
+                caption = caption,
+                status = if (!state.isOnline) EvaScanStatus.OFFLINE else EvaScanStatus.ERROR,
+                apiKeyError = if (EvaAiErrorClassifier.isKeyOrAuthError(throwable)) caption else state.apiKeyError
+            )
+        }
+
+        // Speak error ONCE (never spam in a loop), or always answer if user explicitly asked a question
+        if (isVoiceAnswer || lastAnnouncedErrorKey != errorKey) {
+            lastAnnouncedErrorKey = errorKey
+            if (_uiState.value.settings.voiceEnabled) {
+                ttsManager.speak(text = spoken, language = language)
             }
         }
     }
 
-    fun testApiConnection() {
-        if (!networkStatusProvider.refreshNow()) {
-            _uiState.update {
-                it.copy(
-                    isOnline = false,
-                    apiConnectionStatus = it.apiConnectionStatus.copy(
-                        state = ConnectionCheckState.FAILED,
-                        message = "Offline: Cannot test API connection without internet access."
-                    )
-                )
-            }
-            return
-        }
-
-        val config = preferences.value.aiConfig
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    apiConnectionStatus = it.apiConnectionStatus.copy(
-                        state = ConnectionCheckState.TESTING,
-                        message = "Testing ${config.provider.displayName} (${config.activeModelId})…"
-                    )
-                )
-            }
-            val result = aiClient.testConnection(config)
-            val nowMs = System.currentTimeMillis()
-            if (result.success) {
-                localRepository.recordApiConnectionSuccess(nowMs)
-            }
-            _uiState.update { state ->
-                state.copy(
-                    apiConnectionStatus = ApiConnectionStatus(
-                        state = if (result.success) ConnectionCheckState.CONNECTED else ConnectionCheckState.FAILED,
-                        message = result.message,
-                        lastSuccessAtMs = if (result.success) nowMs else state.apiConnectionStatus.lastSuccessAtMs,
-                        latencyMs = result.latencyMs,
-                        discoveredModels = result.discoveredModels,
-                        modelAvailable = result.modelAvailable
-                    ),
-                    systemDiagnostics = state.systemDiagnostics.copy(
-                        lastRequestStatus = if (result.success) "CONNECTION OK" else "CONNECTION FAILED",
-                        lastErrorMessage = if (result.success) null else result.message,
-                        lastActiveModelUsed = config.activeModelId,
-                        lastLatencyMs = result.latencyMs
-                    )
-                )
-            }
-        }
-    }
-
-    // --- Conversate Mode ---
-
-    fun generateConversationCues() {
-        if (!networkStatusProvider.refreshNow()) {
-            _uiState.update {
-                it.copy(
-                    isOnline = false,
-                    aiState = AiCallState.Error("Offline: AI Cues require internet. Live note saving still works locally.", isOffline = true)
-                )
-            }
-            return
-        }
-        val recent = _uiState.value.transcriptLines.takeLast(6).joinToString(" | ")
-        val prompt = if (recent.isNotBlank()) {
-            "Based on this live conversation transcript, give me 3 ultra-concise AR talking cues or smart reply points: \"$recent\""
-        } else {
-            "Give me 3 concise conversation starter cues for a smart glasses demo."
-        }
-        val requestId = requestIdGen.incrementAndGet()
-        activeRequestId = requestId
-        val activeConfig = preferences.value.aiConfig
-
-        activeAiJob?.cancel()
-        activeAiJob = viewModelScope.launch {
-            _uiState.update { it.copy(aiState = AiCallState.Loading("GENERATING AI CUES…", isVisionScan = false)) }
-            try {
-                val response = aiClient.queryEvaHud(
-                    userPrompt = prompt,
-                    activeMode = HudMode.CONVERSATE,
-                    cameraFrame = null,
-                    extraContext = "Return concise talking cues in hud_lines.",
-                    config = activeConfig
-                )
-                if (requestId != activeRequestId) return@launch
-                _uiState.update {
-                    it.copy(
-                        aiState = AiCallState.Success(response),
-                        lastResponse = response,
-                        conversationCues = response.hudLines.ifEmpty { listOf(response.spokenReply) }
-                    )
-                }
-            } catch (e: TimeoutCancellationException) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "cues_timeout", throwable = e)
-                _uiState.update { it.copy(aiState = AiCallState.Error("Cue generation timed out. Please retry.")) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "cues_failed", throwable = e)
-                _uiState.update { it.copy(aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))) }
-            }
-        }
-    }
-
-    fun saveCurrentTranscriptAsNote(customContent: String? = null, customTitle: String? = null) {
-        val content = customContent?.trim().takeIf { !it.isNullOrBlank() }
-            ?: _uiState.value.transcriptLines.takeLast(8).joinToString("\n").trim()
-        if (content.isBlank()) {
-            _uiState.update { it.copy(statusBanner = "NO SPEECH TO SAVE YET") }
-            return
-        }
-        viewModelScope.launch {
-            val title = customTitle?.trim().takeIf { !it.isNullOrBlank() }
-                ?: content.lineSequence().first().take(34)
-            localRepository.saveVoiceNote(title = title, content = content, sourceMode = "conversate")
-                .onSuccess {
-                    _uiState.update { it.copy(statusBanner = "VOICE NOTE SAVED LOCALLY") }
-                }
-                .onFailure { err ->
-                    _uiState.update { it.copy(statusBanner = err.localizedMessage ?: "FAILED TO SAVE NOTE") }
-                }
-        }
-    }
-
-    fun clearTranscript() {
-        _uiState.update { it.copy(transcriptLines = emptyList(), conversationCues = emptyList()) }
-    }
-
-    fun toggleNotesDrawer(show: Boolean) {
-        _uiState.update { it.copy(showNotesDrawer = show) }
-    }
-
-    fun deleteVoiceNote(id: Long) {
-        viewModelScope.launch {
-            localRepository.deleteVoiceNote(id)
-                .onFailure { _uiState.update { it.copy(statusBanner = "FAILED TO DELETE NOTE") } }
-        }
-    }
-
-    // --- Live Translate Mode ---
-
-    fun setTranslateTarget(language: String) {
-        viewModelScope.launch { localRepository.setTranslateTarget(language) }
-    }
-
-    fun translateUtterance(sourceText: String) {
-        val cleaned = sourceText.trim()
-        if (cleaned.isEmpty()) return
-        if (!networkStatusProvider.refreshNow()) {
-            _uiState.update {
-                it.copy(
-                    isOnline = false,
-                    aiState = AiCallState.Error("Offline: Live translation needs internet access.", isOffline = true)
-                )
-            }
-            return
-        }
-        val targetLang = preferences.value.translateTargetLang
-        val activeConfig = preferences.value.aiConfig
-        val requestId = requestIdGen.incrementAndGet()
-        activeRequestId = requestId
-
-        activeAiJob?.cancel()
-        activeAiJob = viewModelScope.launch {
-            _uiState.update { it.copy(aiState = AiCallState.Loading("TRANSLATING -> ${targetLang.uppercase()}…", isVisionScan = false)) }
-            try {
-                val response = aiClient.queryEvaHud(
-                    userPrompt = "Translate the following speech cleanly into $targetLang. Put the translated subtitle in hud_lines[0] and original language tag in hud_title: \"$cleaned\"",
-                    activeMode = HudMode.TRANSLATE,
-                    cameraFrame = null,
-                    extraContext = "Target language: $targetLang",
-                    config = activeConfig
-                )
-                if (requestId != activeRequestId) return@launch
-                val translated = response.hudLines.joinToString(" ").ifBlank { response.spokenReply }
-                val entry = TranslateEntry(
-                    sourceText = cleaned,
-                    translatedText = translated,
-                    targetLanguage = targetLang,
-                    fromCamera = false
-                )
-                _uiState.update { state ->
-                    state.copy(
-                        aiState = AiCallState.Success(response),
-                        lastResponse = response,
-                        translateHistory = (state.translateHistory + entry).takeLast(12)
-                    )
-                }
-            } catch (e: TimeoutCancellationException) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "translate_timeout", throwable = e)
-                _uiState.update { it.copy(aiState = AiCallState.Error("Translation timed out. Please try again.")) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "translate_failed", throwable = e)
-                _uiState.update { it.copy(aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))) }
-            }
-        }
-    }
-
-    fun translateCameraText() {
-        if (!networkStatusProvider.refreshNow()) {
-            _uiState.update {
-                it.copy(
-                    isOnline = false,
-                    aiState = AiCallState.Error("Offline: Visual translation needs internet access.", isOffline = true)
-                )
-            }
-            return
-        }
-        val targetLang = preferences.value.translateTargetLang
-        val activeConfig = preferences.value.aiConfig
-        val requestId = requestIdGen.incrementAndGet()
-        activeRequestId = requestId
-
-        activeAiJob?.cancel()
-        activeAiJob = viewModelScope.launch {
-            _uiState.update { it.copy(aiState = AiCallState.Loading("SCANNING VISUAL TEXT…", isVisionScan = true)) }
-            try {
-                val frame = cameraFrameHolder.captureDownscaledFrame()
-                if (frame == null) {
-                    _uiState.update {
-                        it.copy(aiState = AiCallState.Error("Camera frame unavailable. Grant camera access to scan visual text."))
-                    }
-                    return@launch
-                }
-                val response = aiClient.queryEvaHud(
-                    userPrompt = "Read any visible text, signs, labels, or menus in this camera frame and translate it into $targetLang. Populate vision_details.visible_text, bounding_box around the text region, and concise translated subtitle lines in hud_lines.",
-                    activeMode = HudMode.TRANSLATE,
-                    cameraFrame = frame,
-                    extraContext = "Live Camera Visual Translate -> $targetLang",
-                    config = activeConfig
-                )
-                if (requestId != activeRequestId) return@launch
-                val translated = response.hudLines.joinToString(" ").ifBlank { response.spokenReply }
-                val entry = TranslateEntry(
-                    sourceText = response.visionDetails?.visibleText ?: response.objectLabel ?: "CAMERA TEXT",
-                    translatedText = translated,
-                    targetLanguage = targetLang,
-                    fromCamera = true
-                )
-                _uiState.update { state ->
-                    state.copy(
-                        aiState = AiCallState.Success(response),
-                        lastResponse = response,
-                        translateHistory = (state.translateHistory + entry).takeLast(12)
-                    )
-                }
-            } catch (e: TimeoutCancellationException) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "camera_translate_timeout", throwable = e)
-                _uiState.update { it.copy(aiState = AiCallState.Error("Visual translation timed out.")) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (requestId != activeRequestId) return@launch
-                EvaLogger.error("AI", "camera_translate_failed", throwable = e)
-                _uiState.update { it.copy(aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))) }
-            }
-        }
-    }
-
-    // --- Teleprompt Mode ---
-
-    fun selectScript(scriptId: Long) {
-        _uiState.update { it.copy(selectedScriptId = scriptId, isTelepromptPlaying = false) }
-    }
-
-    fun setTelepromptPlaying(playing: Boolean) {
-        _uiState.update { it.copy(isTelepromptPlaying = playing) }
-    }
-
-    fun setTelepromptSpeed(speed: Float) {
-        viewModelScope.launch { localRepository.setTelepromptSpeed(speed) }
-    }
-
-    fun setTelepromptFontSp(sizeSp: Float) {
-        viewModelScope.launch { localRepository.setTelepromptFontSp(sizeSp) }
-    }
-
-    fun saveCustomScript(title: String, body: String) {
-        if (body.isBlank()) return
-        viewModelScope.launch {
-            localRepository.saveScript(title.ifBlank { "Untitled Script" }, body)
-                .onSuccess { id ->
-                    _uiState.update { it.copy(selectedScriptId = id, statusBanner = "SCRIPT SAVED") }
-                }
-                .onFailure { err ->
-                    _uiState.update { it.copy(statusBanner = err.localizedMessage ?: "FAILED TO SAVE SCRIPT") }
-                }
-        }
-    }
-
-    fun deleteScript(id: Long) {
-        viewModelScope.launch {
-            localRepository.deleteScript(id)
-            if (_uiState.value.selectedScriptId == id) {
-                _uiState.update { it.copy(selectedScriptId = null, isTelepromptPlaying = false) }
-            }
-        }
-    }
-
-    fun generateAiTelepromptScript(topic: String) {
-        val cleaned = topic.trim()
-        if (cleaned.isEmpty()) return
-        if (!networkStatusProvider.refreshNow()) {
-            _uiState.update {
-                it.copy(
-                    isOnline = false,
-                    aiState = AiCallState.Error("Offline: AI Script Writer requires internet. You can still write custom scripts offline.", isOffline = true)
-                )
-            }
-            return
-        }
-        val activeConfig = preferences.value.aiConfig
-        viewModelScope.launch {
-            _uiState.update { it.copy(isGeneratingScript = true, statusBanner = "WRITING SCRIPT…") }
-            try {
-                val (title, body) = aiClient.generateTelepromptScript(cleaned, config = activeConfig)
-                localRepository.saveScript(title, body)
-                    .onSuccess { id ->
-                        _uiState.update {
-                            it.copy(
-                                selectedScriptId = id,
-                                isGeneratingScript = false,
-                                statusBanner = "AI SCRIPT READY"
-                            )
-                        }
-                    }
-                    .onFailure { err ->
-                        _uiState.update {
-                            it.copy(
-                                isGeneratingScript = false,
-                                statusBanner = err.localizedMessage ?: "SCRIPT SAVE FAILED"
-                            )
-                        }
-                    }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                EvaLogger.error("AI", "teleprompt_gen_failed", throwable = e)
-                _uiState.update {
-                    it.copy(
-                        isGeneratingScript = false,
-                        aiState = AiCallState.Error(EvaAiErrorClassifier.formatUserErrorMessage(e))
-                    )
-                }
-            }
-        }
-    }
-
-    // --- Quick Hub (Weather, Navigation, Tasks, Recordings) ---
-
-    fun refreshWeather(cityQuery: String? = null) {
-        viewModelScope.launch {
-            val online = networkStatusProvider.refreshNow()
-            _uiState.update {
-                it.copy(
-                    isOnline = online,
-                    isWeatherLoading = true,
-                    weatherError = null,
-                    weatherNeedsLocationPermission = false
-                )
-            }
-            when (val outcome = weatherDataSource.fetchWeather(cityQuery = cityQuery, isOnline = online)) {
-                is WeatherOutcome.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            weatherState = outcome.snapshot,
-                            isWeatherLoading = false,
-                            weatherError = null,
-                            weatherNeedsLocationPermission = false
-                        )
-                    }
-                }
-                WeatherOutcome.LocationPermissionRequired -> {
-                    _uiState.update {
-                        it.copy(
-                            weatherState = null,
-                            isWeatherLoading = false,
-                            weatherNeedsLocationPermission = true,
-                            weatherError = "Location permission denied. Grant Location for local weather or enter a city below."
-                        )
-                    }
-                }
-                is WeatherOutcome.LocationUnavailable -> {
-                    _uiState.update {
-                        it.copy(
-                            weatherState = null,
-                            isWeatherLoading = false,
-                            weatherNeedsLocationPermission = false,
-                            weatherError = outcome.reason
-                        )
-                    }
-                }
-                WeatherOutcome.NetworkOffline -> {
-                    _uiState.update {
-                        it.copy(
-                            isWeatherLoading = false,
-                            weatherNeedsLocationPermission = false,
-                            weatherError = "Offline: Live weather unavailable without internet."
-                        )
-                    }
-                }
-                is WeatherOutcome.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            isWeatherLoading = false,
-                            weatherNeedsLocationPermission = false,
-                            weatherError = outcome.message
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun triggerNavigation(destination: String) {
-        val cleaned = destination.trim()
-        if (cleaned.isEmpty()) return
+    private fun announceOfflineOnce() {
+        val state = _uiState.value
+        val language = state.settings.language
+        val (caption, spoken) = EvaAiErrorClassifier.toFriendlyMessage(
+            java.net.UnknownHostException("offline"),
+            language
+        )
         _uiState.update {
             it.copy(
-                lastNavigationDestination = cleaned,
-                statusBanner = "NAVIGATING -> ${cleaned.uppercase()}"
+                status = EvaScanStatus.OFFLINE,
+                caption = caption
             )
         }
-        _effects.tryEmit(HudEffect.OpenNavigation(cleaned))
-    }
-
-    fun addTask(title: String) {
-        val cleaned = title.trim()
-        if (cleaned.isEmpty()) return
-        viewModelScope.launch {
-            localRepository.addTask(cleaned)
-                .onSuccess { _uiState.update { it.copy(statusBanner = "TASK ADDED") } }
-                .onFailure { _uiState.update { it.copy(statusBanner = "FAILED TO SAVE TASK") } }
-        }
-    }
-
-    fun toggleTask(task: HudTaskEntity) {
-        viewModelScope.launch { localRepository.toggleTask(task.id, !task.isDone) }
-    }
-
-    fun deleteTask(id: Long) {
-        viewModelScope.launch { localRepository.deleteTask(id) }
-    }
-
-    fun onRecordingSaved(label: String, filePath: String, durationSec: Int) {
-        viewModelScope.launch {
-            localRepository.addRecording(label = label, filePath = filePath, durationSec = durationSec)
-                .onSuccess {
-                    _uiState.update { it.copy(statusBanner = "RECORDING SAVED (${durationSec}s)") }
-                }
-                .onFailure {
-                    _uiState.update { it.copy(statusBanner = "FAILED TO SAVE RECORDING METADATA") }
-                }
-        }
-    }
-
-    fun deleteRecording(id: Long) {
-        viewModelScope.launch { localRepository.deleteRecording(id) }
-    }
-
-    fun setTtsEnabled(enabled: Boolean) {
-        viewModelScope.launch { localRepository.setTtsEnabled(enabled) }
-    }
-
-    fun setWakeWordEnabled(enabled: Boolean) {
-        viewModelScope.launch { localRepository.setWakeWordEnabled(enabled) }
-    }
-
-    fun dismissError() {
-        if (_uiState.value.aiState is AiCallState.Error) {
-            _uiState.update { it.copy(aiState = AiCallState.Idle) }
-        }
-    }
-
-    private fun buildModeContext(mode: HudMode): String = buildString {
-        append("Target translation language: ${preferences.value.translateTargetLang}. ")
-        val weather = _uiState.value.weatherState
-        if (weather != null) {
-            append("Current weather telemetry: ${weather.locationLabel} ${weather.temperatureC.toInt()}C, ${weather.conditionLabel}. ")
-        }
-        val recent = _uiState.value.transcriptLines.takeLast(3).joinToString(" / ")
-        if (mode == HudMode.CONVERSATE && recent.isNotBlank()) {
-            append("Recent live speech: $recent.")
-        }
-    }
-
-    private suspend fun applyEvaResponse(
-        response: EvaHudResponse,
-        rawUserCommand: String,
-        languageTag: String
-    ) {
-        val suggestedMode = HudMode.fromApiMode(response.mode)
-        _uiState.update { current ->
-            val updatedCues = if (suggestedMode == HudMode.CONVERSATE || response.mode == "conversate") {
-                response.hudLines
-            } else {
-                current.conversationCues
+        if (lastAnnouncedErrorKey != ERROR_KEY_OFFLINE && state.hasApiKey && state.permissions.cameraGranted) {
+            lastAnnouncedErrorKey = ERROR_KEY_OFFLINE
+            if (state.settings.voiceEnabled) {
+                ttsManager.speak(text = spoken, language = language)
             }
-            val updatedTranslations = if (response.mode.equals("translate", ignoreCase = true)) {
-                val translated = response.hudLines.joinToString(" ").ifBlank { response.spokenReply }
-                (current.translateHistory + TranslateEntry(
-                    sourceText = rawUserCommand,
-                    translatedText = translated,
-                    targetLanguage = preferences.value.translateTargetLang
-                )).takeLast(12)
-            } else {
-                current.translateHistory
-            }
-
-            current.copy(
-                activeMode = suggestedMode ?: current.activeMode,
-                aiState = AiCallState.Success(response),
-                lastResponse = response,
-                conversationCues = updatedCues,
-                translateHistory = updatedTranslations
-            )
-        }
-
-        if (response.mode.equals("weather", ignoreCase = true)) {
-            refreshWeather(response.deviceAction.payload.takeIf { it.isNotBlank() })
-        }
-
-        executeDeviceActionIdempotently(response, rawUserCommand)
-
-        if (preferences.value.ttsEnabled && response.spokenReply.isNotBlank()) {
-            _effects.tryEmit(HudEffect.Speak(response.spokenReply, languageTag))
         }
     }
 
-    private suspend fun executeDeviceActionIdempotently(
-        response: EvaHudResponse,
-        rawUserCommand: String
-    ) {
-        val actionType = response.deviceAction.type
-        if (actionType == DeviceActionType.NONE) return
-
-        actionMutex.withLock {
-            if (!executedResponseIds.add(response.responseId)) {
-                EvaLogger.info("ACTION", "suppressed_duplicate_response_id", "type" to actionType.wireValue)
-                return
+    private fun recomputeStatus() {
+        _uiState.update { state ->
+            val nextStatus = when {
+                !state.hasApiKey -> EvaScanStatus.NEEDS_KEY
+                !state.permissions.cameraGranted -> EvaScanStatus.NEEDS_PERMISSION
+                state.isListening -> EvaScanStatus.LISTENING
+                activeAiJob?.isActive == true -> EvaScanStatus.THINKING
+                state.isSpeaking -> EvaScanStatus.SPEAKING
+                !state.isOnline -> EvaScanStatus.OFFLINE
+                state.isAutoScanPaused -> EvaScanStatus.PAUSED
+                state.isBatterySaverPaused -> EvaScanStatus.BATTERY_SAVER
+                else -> EvaScanStatus.SCANNING
             }
-
-            val payload = response.deviceAction.payload.trim()
-            val actionKey = "${actionType.wireValue}:${payload.lowercase()}"
-            val now = System.currentTimeMillis()
-            if (lastActionKey == actionKey && (now - lastActionAtMs) < 3_500L) {
-                EvaLogger.info("ACTION", "suppressed_duplicate_cooldown", "type" to actionType.wireValue)
-                return
-            }
-            lastActionKey = actionKey
-            lastActionAtMs = now
+            state.copy(status = nextStatus)
         }
+    }
 
-        EvaLogger.info("ACTION", "executing", "type" to response.deviceAction.type.wireValue)
-        when (actionType) {
-            DeviceActionType.SAVE_NOTE -> {
-                val payload = response.deviceAction.payload.ifBlank {
-                    response.hudLines.joinToString(" ").ifBlank { rawUserCommand }
-                }
-                localRepository.saveVoiceNote(
-                    title = response.hudTitle.ifBlank { "Eva Voice Note" },
-                    content = payload,
-                    sourceMode = response.mode
-                ).onSuccess {
-                    _uiState.update { it.copy(statusBanner = "NOTE SAVED LOCALLY") }
-                }.onFailure {
-                    _uiState.update { it.copy(statusBanner = "NOTE SAVE FAILED") }
-                }
-            }
-            DeviceActionType.START_RECORDING -> {
-                _effects.tryEmit(HudEffect.StartRecording(response.deviceAction.payload))
-            }
-            DeviceActionType.STOP_RECORDING -> {
-                _effects.tryEmit(HudEffect.StopRecording)
-            }
-            DeviceActionType.OPEN_NAVIGATION -> {
-                val dest = response.deviceAction.payload.ifBlank { rawUserCommand }
-                triggerNavigation(dest)
-            }
-            DeviceActionType.CLEAR_HUD -> {
-                clearHudProjection()
-            }
-            DeviceActionType.NONE -> Unit
-        }
+    override fun onCleared() {
+        super.onCleared()
+        autoScanLoopJob?.cancel()
+        activeAiJob?.cancel()
+        networkMonitor.stop()
+        speechManager.destroy()
+        ttsManager.shutdown()
+        frameHolder.clear()
+    }
+
+    companion object {
+        const val BATTERY_SAVER_IDLE_MS = 60_000L
+        private const val BASE_ERROR_BACKOFF_MS = 5_000L
+        private const val MAX_ERROR_BACKOFF_MS = 30_000L
+        private const val ERROR_KEY_OFFLINE = "offline"
+
+        internal fun normalizeSpeechForDedup(text: String): String =
+            text.trim().lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").replace(Regex("\\s+"), " ")
     }
 }

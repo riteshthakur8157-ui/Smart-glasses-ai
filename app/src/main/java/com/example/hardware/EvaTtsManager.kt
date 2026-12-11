@@ -1,91 +1,514 @@
 package com.example.hardware
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.util.Log
+import android.speech.tts.Voice
+import com.example.ai.EvaLanguage
+import com.example.ai.EvaResponseParser
+import com.example.diagnostics.EvaLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.math.PI
+import kotlin.math.sin
 
-private const val TAG = "EvaTtsManager"
-
+/**
+ * Natural speech output manager for Eva Smart Glasses.
+ *
+ * Primary path:
+ * - Synthesizes warm female speech via Gemini TTS (`gemini-2.5-flash-preview-tts`, 24 kHz 16-bit mono PCM)
+ * - Streams sentence-by-sentence with next-sentence prefetching for low latency
+ * - Caches synthesized PCM audio in an in-memory LRU cache for instant playback of repeated phrases
+ *
+ * Offline / error fallback:
+ * - Android TextToSpeech using the best on-device (non-network-required) hi-IN / en-IN voice
+ *   at natural rate (~0.97f) and pitch (1.0f).
+ */
 class EvaTtsManager(
     context: Context,
-    private val onSpeakingStateChanged: (Boolean) -> Unit
+    private val synthesizeGeminiPcm: suspend (String) -> Result<ByteArray>
 ) {
-    private var tts: TextToSpeech? = null
-    private var isReady = false
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
+    private val speechGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var activeSpeakJob: Job? = null
+
+    @Volatile
+    private var activeAudioTrack: AudioTrack? = null
+
+    private val audioTrackLock = Any()
+
+    // Thread-safe LRU cache for synthesized 24kHz PCM phrases
+    private val pcmCacheLock = Any()
+    private val pcmCache = object : LinkedHashMap<String, ByteArray>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
+            return size > MAX_CACHED_PHRASES || totalCachedBytes > MAX_CACHE_BYTES
+        }
+    }
+    private var totalCachedBytes: Long = 0L
+
+    // Offline Android TTS fallback
+    @Volatile
+    private var androidTts: TextToSpeech? = null
+
+    @Volatile
+    private var androidTtsReady: Boolean = false
+
+    @Volatile
+    private var isShutDown: Boolean = false
+
     init {
-        tts = TextToSpeech(context.applicationContext) { status ->
-            isReady = status == TextToSpeech.SUCCESS
-            if (isReady) {
-                tts?.language = Locale.getDefault()
-                tts?.setSpeechRate(1.05f)
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        _isSpeaking.value = true
-                        onSpeakingStateChanged(true)
+        initOfflineFallbackTts()
+    }
+
+    /**
+     * Speaks ONLY clean natural speech. Interrupts any currently playing utterance immediately.
+     */
+    fun speak(
+        text: String,
+        language: EvaLanguage = EvaLanguage.HINGLISH,
+        playAlertToneFirst: Boolean = false,
+        onComplete: (() -> Unit)? = null
+    ) {
+        if (isShutDown) return
+        val cleaned = EvaResponseParser.sanitizeSpeech(text)
+        if (cleaned.isEmpty()) {
+            onComplete?.invoke()
+            return
+        }
+
+        val generation = stopInternal()
+        val sentences = splitIntoSentences(cleaned)
+        if (sentences.isEmpty()) {
+            onComplete?.invoke()
+            return
+        }
+
+        _isSpeaking.value = true
+        activeSpeakJob = scope.launch {
+            try {
+                if (playAlertToneFirst && isGenerationActive(generation)) {
+                    playPcmBlocking(generateSafetyAlertChimePcm(), generation)
+                }
+
+                // Prefetch sentence 0 immediately, then prefetch sentence i+1 while playing sentence i
+                var nextFetch = async { fetchOrCachePcm(sentences[0]) }
+
+                for (index in sentences.indices) {
+                    if (!isActive || !isGenerationActive(generation)) break
+
+                    val currentSentence = sentences[index]
+                    val currentResult = nextFetch.await()
+
+                    // Start prefetching next sentence before blocking on AudioTrack playback
+                    if (index + 1 < sentences.size && isActive && isGenerationActive(generation)) {
+                        val upcoming = sentences[index + 1]
+                        nextFetch = async { fetchOrCachePcm(upcoming) }
                     }
 
-                    override fun onDone(utteranceId: String?) {
-                        _isSpeaking.value = false
-                        onSpeakingStateChanged(false)
-                    }
+                    if (!isActive || !isGenerationActive(generation)) break
 
-                    @Deprecated("Deprecated in Android API")
-                    override fun onError(utteranceId: String?) {
-                        _isSpeaking.value = false
-                        onSpeakingStateChanged(false)
+                    val pcmBytes = currentResult.getOrNull()
+                    if (pcmBytes != null && pcmBytes.isNotEmpty()) {
+                        val played = playPcmBlocking(pcmBytes, generation)
+                        if (!played && isGenerationActive(generation)) {
+                            speakWithAndroidFallback(currentSentence, language, generation)
+                        }
+                    } else {
+                        speakWithAndroidFallback(currentSentence, language, generation)
                     }
-                })
-            } else {
-                Log.w(TAG, "TextToSpeech initialization failed with status=$status")
+                }
+            } catch (_: CancellationException) {
+                // Expected when interrupted by user speech or newer response
+            } catch (err: Throwable) {
+                EvaLogger.warn("TTS", "speak_pipeline_failed", throwable = err)
+            } finally {
+                if (isGenerationActive(generation)) {
+                    _isSpeaking.value = false
+                    onComplete?.invoke()
+                }
             }
         }
     }
 
-    fun speak(text: String, preferredLanguageTag: String = "auto") {
-        if (!isReady || text.isBlank()) return
-        val hasDevanagari = text.any { it in '\u0900'..'\u097F' }
-        val desiredLocale = when {
-            hasDevanagari || preferredLanguageTag.equals("hi-IN", ignoreCase = true) ->
-                Locale.forLanguageTag("hi-IN")
-            preferredLanguageTag.equals("en-IN", ignoreCase = true) ->
-                Locale.forLanguageTag("en-IN")
-            preferredLanguageTag.equals("en-US", ignoreCase = true) ->
-                Locale.US
-            else -> Locale.getDefault()
-        }
-        runCatching {
-            tts?.language = desiredLocale
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
-        }.onFailure {
-            Log.w(TAG, "TTS speak failed", it)
-            _isSpeaking.value = false
-            onSpeakingStateChanged(false)
+    /**
+     * Plays a crisp, distinctive two-tone safety alert chime without needing audio assets.
+     */
+    fun playSafetyAlertTone() {
+        if (isShutDown) return
+        val gen = speechGeneration.get()
+        scope.launch {
+            playPcmBlocking(generateSafetyAlertChimePcm(), gen)
         }
     }
 
+    /**
+     * Immediately halts all Gemini AudioTrack playback and offline Android TTS.
+     */
     fun stop() {
-        runCatching { tts?.stop() }
+        stopInternal()
         _isSpeaking.value = false
-        onSpeakingStateChanged(false)
     }
 
     fun shutdown() {
-        runCatching {
-            tts?.stop()
-            tts?.shutdown()
-        }
-        tts = null
-        isReady = false
+        isShutDown = true
+        stopInternal()
         _isSpeaking.value = false
+        scope.cancel()
+        runCatching {
+            androidTts?.stop()
+            androidTts?.shutdown()
+        }
+        androidTts = null
+        androidTtsReady = false
+        synchronized(pcmCacheLock) {
+            pcmCache.clear()
+            totalCachedBytes = 0L
+        }
+    }
+
+    private fun stopInternal(): Long {
+        val nextGen = speechGeneration.incrementAndGet()
+        activeSpeakJob?.cancel()
+        activeSpeakJob = null
+        synchronized(audioTrackLock) {
+            activeAudioTrack?.let { track ->
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                        track.flush()
+                        track.stop()
+                    }
+                    track.release()
+                }
+            }
+            activeAudioTrack = null
+        }
+        runCatching { androidTts?.stop() }
+        return nextGen
+    }
+
+    private fun isGenerationActive(generation: Long): Boolean =
+        !isShutDown && speechGeneration.get() == generation
+
+    private suspend fun fetchOrCachePcm(sentence: String): Result<ByteArray> {
+        val key = normalizeCacheKey(sentence)
+        synchronized(pcmCacheLock) {
+            pcmCache[key]?.let { cached ->
+                return Result.success(cached)
+            }
+        }
+        val fetched = synthesizeGeminiPcm(sentence)
+        fetched.getOrNull()?.let { bytes ->
+            if (bytes.isNotEmpty() && bytes.size <= MAX_SINGLE_ENTRY_BYTES) {
+                synchronized(pcmCacheLock) {
+                    val prev = pcmCache.put(key, bytes)
+                    if (prev != null) totalCachedBytes -= prev.size
+                    totalCachedBytes += bytes.size
+                    while (totalCachedBytes > MAX_CACHE_BYTES && pcmCache.size > 1) {
+                        val firstKey = pcmCache.entries.firstOrNull()?.key ?: break
+                        val removed = pcmCache.remove(firstKey)
+                        if (removed != null) totalCachedBytes -= removed.size
+                    }
+                }
+            }
+        }
+        return fetched
+    }
+
+    private suspend fun playPcmBlocking(pcmBytes: ByteArray, generation: Long): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!isGenerationActive(generation) || pcmBytes.isEmpty()) return@withContext false
+
+            val minBuf = runCatching {
+                AudioTrack.getMinBufferSize(
+                    GEMINI_PCM_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+            }.getOrDefault(-1)
+
+            if (minBuf <= 0) return@withContext false
+
+            val track = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(GEMINI_PCM_SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(maxOf(minBuf * 2, WRITE_CHUNK_BYTES))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }.onFailure { err ->
+                EvaLogger.warn("TTS", "audiotrack_build_failed", throwable = err)
+            }.getOrNull() ?: return@withContext false
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { track.release() }
+                return@withContext false
+            }
+
+            synchronized(audioTrackLock) {
+                if (!isGenerationActive(generation)) {
+                    runCatching { track.release() }
+                    return@withContext false
+                }
+                activeAudioTrack = track
+            }
+
+            try {
+                track.play()
+                var offset = 0
+                while (offset < pcmBytes.size && isGenerationActive(generation)) {
+                    val count = minOf(WRITE_CHUNK_BYTES, pcmBytes.size - offset)
+                    val written = track.write(pcmBytes, offset, count, AudioTrack.WRITE_BLOCKING)
+                    if (written <= 0) break
+                    offset += written
+                }
+                if (isGenerationActive(generation)) {
+                    // Wait briefly for hardware buffer tail to drain cleanly
+                    val tailMs = ((minBuf.toFloat() / (GEMINI_PCM_SAMPLE_RATE * 2f)) * 1000f)
+                        .toLong()
+                        .coerceIn(40L, 180L)
+                    kotlinx.coroutines.delay(tailMs)
+                }
+                true
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                EvaLogger.warn("TTS", "audiotrack_play_failed", throwable = err)
+                false
+            } finally {
+                synchronized(audioTrackLock) {
+                    if (activeAudioTrack === track) {
+                        activeAudioTrack = null
+                    }
+                }
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.stop()
+                    }
+                    track.release()
+                }
+            }
+        }
+
+    private fun initOfflineFallbackTts() {
+        runCatching {
+            androidTts = TextToSpeech(appContext) { status ->
+                if (status == TextToSpeech.SUCCESS && !isShutDown) {
+                    androidTtsReady = true
+                    configureOfflineVoice(EvaLanguage.HINGLISH)
+                } else {
+                    androidTtsReady = false
+                }
+            }
+        }.onFailure { err ->
+            EvaLogger.warn("TTS", "android_tts_init_failed", throwable = err)
+            androidTtsReady = false
+        }
+    }
+
+    private fun configureOfflineVoice(language: EvaLanguage) {
+        val tts = androidTts ?: return
+        val preferHindi = language != EvaLanguage.ENGLISH || detectPreferredHindi(language)
+        val targetLocale = if (preferHindi) Locale.forLanguageTag("hi-IN") else Locale.forLanguageTag("en-IN")
+
+        runCatching {
+            tts.setSpeechRate(0.97f)
+            tts.setPitch(1.0f)
+
+            val bestVoice = selectBestOfflineVoice(tts.voices, targetLocale)
+            if (bestVoice != null) {
+                tts.voice = bestVoice
+            } else {
+                val res = tts.setLanguage(targetLocale)
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts.setLanguage(Locale.forLanguageTag("en-IN"))
+                }
+            }
+        }
+    }
+
+    private fun detectPreferredHindi(language: EvaLanguage): Boolean =
+        language == EvaLanguage.HINDI || language == EvaLanguage.HINGLISH
+
+    private suspend fun speakWithAndroidFallback(
+        sentence: String,
+        language: EvaLanguage,
+        generation: Long
+    ) {
+        val tts = androidTts
+        if (!androidTtsReady || tts == null || !isGenerationActive(generation)) return
+
+        val effectiveLanguage = if (containsDevanagari(sentence)) EvaLanguage.HINDI else language
+        configureOfflineVoice(effectiveLanguage)
+
+        val utteranceId = "eva_${UUID.randomUUID()}"
+        suspendCancellableCoroutine<Unit> { cont ->
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) = Unit
+
+                override fun onDone(id: String?) {
+                    if (id == utteranceId && cont.isActive) cont.resume(Unit)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(id: String?) {
+                    if (id == utteranceId && cont.isActive) cont.resume(Unit)
+                }
+
+                override fun onError(id: String?, errorCode: Int) {
+                    if (id == utteranceId && cont.isActive) cont.resume(Unit)
+                }
+            })
+
+            cont.invokeOnCancellation {
+                runCatching { tts.stop() }
+            }
+
+            val queued = runCatching {
+                tts.speak(sentence, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            }.getOrDefault(TextToSpeech.ERROR)
+
+            if (queued != TextToSpeech.SUCCESS && cont.isActive) {
+                cont.resume(Unit)
+            }
+        }
+    }
+
+    companion object {
+        const val GEMINI_PCM_SAMPLE_RATE = 24_000
+        private const val WRITE_CHUNK_BYTES = 4096
+        private const val MAX_CACHED_PHRASES = 32
+        private const val MAX_CACHE_BYTES = 4L * 1024L * 1024L
+        private const val MAX_SINGLE_ENTRY_BYTES = 1024 * 1024
+
+        /**
+         * Splits spoken text into clean natural sentences (supporting English punctuation and Devanagari danda '।').
+         */
+        fun splitIntoSentences(text: String): List<String> {
+            val cleaned = EvaResponseParser.sanitizeSpeech(text)
+            if (cleaned.isEmpty()) return emptyList()
+            val rawParts = cleaned.split(Regex("(?<=[.!?।])\\s+"))
+            val result = ArrayList<String>(rawParts.size)
+            for (part in rawParts) {
+                val trimmed = part.trim()
+                if (trimmed.isNotEmpty()) {
+                    result.add(trimmed)
+                }
+            }
+            return result
+        }
+
+        fun normalizeCacheKey(sentence: String): String =
+            sentence.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+
+        fun containsDevanagari(text: String): Boolean =
+            text.any { ch -> ch in '\u0900'..'\u097F' }
+
+        /**
+         * Selects the highest-quality local (non-network-required) voice matching hi-IN or en-IN.
+         */
+        fun selectBestOfflineVoice(voices: Set<Voice>?, preferredLocale: Locale): Voice? {
+            if (voices.isNullOrEmpty()) return null
+            val offlineVoices = voices.filter { !it.isNetworkConnectionRequired }
+            if (offlineVoices.isEmpty()) return null
+
+            val lang = preferredLocale.language.lowercase(Locale.ROOT)
+            val country = preferredLocale.country.lowercase(Locale.ROOT)
+
+            val exactRegion = offlineVoices.filter {
+                it.locale.language.equals(lang, ignoreCase = true) &&
+                    it.locale.country.equals(country, ignoreCase = true)
+            }
+            val sameLang = offlineVoices.filter {
+                it.locale.language.equals(lang, ignoreCase = true)
+            }
+            val indianEnglish = offlineVoices.filter {
+                it.locale.language.equals("en", ignoreCase = true) &&
+                    it.locale.country.equals("IN", ignoreCase = true)
+            }
+
+            val pool = when {
+                exactRegion.isNotEmpty() -> exactRegion
+                sameLang.isNotEmpty() -> sameLang
+                indianEnglish.isNotEmpty() -> indianEnglish
+                else -> return null
+            }
+
+            // Prefer highest quality and female-named voices where present
+            return pool.maxByOrNull { voice ->
+                val name = voice.name.lowercase(Locale.ROOT)
+                val femaleBonus = if (name.contains("female") || name.contains("-f-") || name.contains("hid")) 100 else 0
+                voice.quality * 10 - voice.latency + femaleBonus
+            }
+        }
+
+        /**
+         * Generates a short, clear two-pulse alert chime (24 kHz 16-bit mono PCM) for safety warnings.
+         */
+        fun generateSafetyAlertChimePcm(): ByteArray {
+            val sampleRate = GEMINI_PCM_SAMPLE_RATE
+            val pulse1Samples = (sampleRate * 0.09).toInt()
+            val gapSamples = (sampleRate * 0.04).toInt()
+            val pulse2Samples = (sampleRate * 0.12).toInt()
+            val totalSamples = pulse1Samples + gapSamples + pulse2Samples
+            val pcm = ByteArray(totalSamples * 2)
+
+            fun writeTone(startIdx: Int, count: Int, freqHz: Double, amplitude: Double) {
+                for (i in 0 until count) {
+                    val env = when {
+                        i < 160 -> i / 160.0
+                        i > count - 200 -> (count - i).coerceAtLeast(0) / 200.0
+                        else -> 1.0
+                    }
+                    val sample = (sin(2.0 * PI * freqHz * i / sampleRate) * amplitude * env * 32767.0)
+                        .toInt()
+                        .coerceIn(-32768, 32767)
+                    val byteIdx = (startIdx + i) * 2
+                    pcm[byteIdx] = (sample and 0xFF).toByte()
+                    pcm[byteIdx + 1] = ((sample ushr 8) and 0xFF).toByte()
+                }
+            }
+
+            writeTone(0, pulse1Samples, freqHz = 880.0, amplitude = 0.42)
+            writeTone(pulse1Samples + gapSamples, pulse2Samples, freqHz = 1175.0, amplitude = 0.48)
+            return pcm
+        }
     }
 }

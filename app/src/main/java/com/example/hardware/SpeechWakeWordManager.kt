@@ -1,402 +1,347 @@
 package com.example.hardware
 
-import android.Manifest
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import androidx.core.content.ContextCompat
+import com.example.ai.EvaLanguage
 import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.Locale
-
-enum class SpeechListeningState {
-    IDLE,
-    STANDBY_WAKE,
-    WAKE_ARMED,
-    DIRECT_COMMAND,
-    PAUSED,
-    UNAVAILABLE
-}
 
 /**
- * Wraps Android SpeechRecognizer to detect "Hey Eva", capture direct commands,
- * detect voice stop triggers ("stop speaking" / "band karo"), and stream live speech
- * while deduplicating OEM double-result callbacks and respecting permissions/lifecycle.
+ * Voice input manager built on Android SpeechRecognizer.
+ * - Default mode: reliable Tap-to-Talk (push-to-talk) in hi-IN with automatic en-IN fallback.
+ * - Optional mode: passive "Hey Eva" wake-word standby (disabled by default).
+ * - Fires [onUserStartedTalking] the moment speech starts so Eva immediately stops speaking.
  */
 class SpeechWakeWordManager(
-    private val context: Context,
-    private val onWakeTriggered: () -> Unit,
-    private val onCommandCaptured: (String) -> Unit,
-    private val onContinuousSpeechLine: (String) -> Unit,
-    private val onPermissionRevoked: () -> Unit = {},
-    private val onStopVoiceRequested: () -> Unit = {}
+    context: Context,
+    private val onUserStartedTalking: () -> Unit,
+    private val onVoiceQueryCaptured: (String) -> Unit,
+    private val onVoiceError: (String) -> Unit
 ) {
+    private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var recognizer: SpeechRecognizer? = null
 
-    private val _state = MutableStateFlow(SpeechListeningState.IDLE)
-    val state: StateFlow<SpeechListeningState> = _state.asStateFlow()
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isDestroyed = false
+    private var wakeWordEnabled = false
+    private var isPushToTalkActive = false
+    private var isEvaSpeaking = false
+    private var isAppForeground = true
+    private var currentLanguage = EvaLanguage.HINGLISH
+    private var triedLocaleFallback = false
+    private var consecutiveStandbyErrors = 0
 
-    private val _partialText = MutableStateFlow("")
-    val partialText: StateFlow<String> = _partialText.asStateFlow()
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
-    private val _rmsLevel = MutableStateFlow(0f)
-    val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
+    private val _partialTranscript = MutableStateFlow("")
+    val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
 
-    private var keepRunning = false
-    private var isPausedExternally = false
-    private var awaitNextAsCommand = false
-    private var isDirectCapture = false
-    private var lastLocaleTag: String = Locale.getDefault().toLanguageTag()
-
-    // Duplicate callback suppression
-    private var lastFinalTranscript: String = ""
-    private var lastFinalAtMs: Long = 0L
-
-    private val wakePatterns = listOf(
-        Regex("\\b(?:hey|hi|ok|okay|hello)?\\s*e+v+a+\\b", RegexOption.IGNORE_CASE),
-        Regex("\\b(?:hey|hi|ok)\\s+a+v+a+\\b", RegexOption.IGNORE_CASE),
-        Regex("(?:हे|हाय|ओके)?\\s*ईवा")
-    )
-
-    private val stopVoiceCommands = setOf(
-        "stop",
-        "stop speaking",
-        "eva stop",
-        "quiet",
-        "cancel",
-        "chup",
-        "band karo",
-        "ruko",
-        "बंद करो",
-        "रुको"
-    )
-
-    private val restartRunnable = Runnable {
-        if (keepRunning && !isPausedExternally) {
-            beginRecognitionInternal()
+    private val restartStandbyRunnable = Runnable {
+        if (!isDestroyed && isAppForeground && wakeWordEnabled && !isPushToTalkActive && !isEvaSpeaking) {
+            startRecognizerInternal(
+                localeTag = currentLanguage.speechLocaleTag,
+                forPushToTalk = false
+            )
         }
     }
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
-
-    fun setLanguagePreference(tag: String) {
-        lastLocaleTag = when (tag.trim().lowercase()) {
-            "", "auto" -> Locale.getDefault().toLanguageTag()
-            else -> tag.trim()
-        }
-    }
-
-    private fun hasMicPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-
-    fun startStandby(localeTag: String = lastLocaleTag) {
+    fun startPushToTalk(language: EvaLanguage) {
+        if (isDestroyed) return
+        currentLanguage = language
+        triedLocaleFallback = false
         mainHandler.post {
-            setLanguagePreference(localeTag)
-            if (!hasMicPermission()) {
-                keepRunning = false
-                _state.value = SpeechListeningState.IDLE
-                onPermissionRevoked()
+            if (isDestroyed) return@post
+            mainHandler.removeCallbacks(restartStandbyRunnable)
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                onVoiceError("Speech recognition unavailable on this device.")
                 return@post
             }
-            if (!isAvailable()) {
-                _state.value = SpeechListeningState.UNAVAILABLE
-                return@post
-            }
-            keepRunning = true
-            isPausedExternally = false
-            isDirectCapture = false
-            awaitNextAsCommand = false
-            _state.value = SpeechListeningState.STANDBY_WAKE
-            beginRecognitionInternal()
+            onUserStartedTalking()
+            isPushToTalkActive = true
+            _partialTranscript.value = ""
+            startRecognizerInternal(localeTag = language.speechLocaleTag, forPushToTalk = true)
         }
     }
 
-    fun startDirectCommandCapture(localeTag: String = lastLocaleTag) {
+    fun cancelListening() {
         mainHandler.post {
-            setLanguagePreference(localeTag)
-            if (!hasMicPermission()) {
-                keepRunning = false
-                _state.value = SpeechListeningState.IDLE
-                onPermissionRevoked()
-                return@post
-            }
-            if (!isAvailable()) {
-                _state.value = SpeechListeningState.UNAVAILABLE
-                return@post
-            }
-            mainHandler.removeCallbacks(restartRunnable)
-            isPausedExternally = false
-            isDirectCapture = true
-            awaitNextAsCommand = true
-            _partialText.value = ""
-            _state.value = SpeechListeningState.DIRECT_COMMAND
-            stopRecognizerInternal()
-            beginRecognitionInternal()
-        }
-    }
-
-    fun pauseTemporarily() {
-        mainHandler.post {
-            isPausedExternally = true
-            mainHandler.removeCallbacks(restartRunnable)
-            stopRecognizerInternal()
-            _rmsLevel.value = 0f
-            _partialText.value = ""
-            if (_state.value != SpeechListeningState.UNAVAILABLE) {
-                _state.value = SpeechListeningState.PAUSED
+            mainHandler.removeCallbacks(restartStandbyRunnable)
+            isPushToTalkActive = false
+            _isListening.value = false
+            _partialTranscript.value = ""
+            runCatching { speechRecognizer?.cancel() }
+            if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
+                scheduleStandbyRestart(900L)
             }
         }
     }
 
-    fun resumeIfEnabled(enabled: Boolean) {
+    fun setWakeWordEnabled(enabled: Boolean, language: EvaLanguage) {
+        currentLanguage = language
         mainHandler.post {
-            isPausedExternally = false
-            if (!hasMicPermission()) {
-                stopAllInternal()
-                onPermissionRevoked()
-                return@post
-            }
-            if (enabled && keepRunning) {
-                isDirectCapture = false
-                _state.value = if (awaitNextAsCommand) {
-                    SpeechListeningState.WAKE_ARMED
-                } else {
-                    SpeechListeningState.STANDBY_WAKE
+            wakeWordEnabled = enabled
+            mainHandler.removeCallbacks(restartStandbyRunnable)
+            if (enabled) {
+                consecutiveStandbyErrors = 0
+                if (isAppForeground && !isPushToTalkActive && !isEvaSpeaking) {
+                    scheduleStandbyRestart(500L)
                 }
-                scheduleRestart(350L)
-            } else if (!enabled) {
-                stopAllInternal()
+            } else if (!isPushToTalkActive) {
+                _isListening.value = false
+                runCatching { speechRecognizer?.cancel() }
             }
         }
     }
 
-    fun stopAll() {
-        mainHandler.post { stopAllInternal() }
+    fun setLanguage(language: EvaLanguage) {
+        currentLanguage = language
     }
 
-    private fun stopAllInternal() {
-        keepRunning = false
-        isDirectCapture = false
-        awaitNextAsCommand = false
-        mainHandler.removeCallbacks(restartRunnable)
-        stopRecognizerInternal()
-        _partialText.value = ""
-        _rmsLevel.value = 0f
-        if (_state.value != SpeechListeningState.UNAVAILABLE) {
-            _state.value = SpeechListeningState.IDLE
+    fun setEvaSpeaking(speaking: Boolean) {
+        mainHandler.post {
+            isEvaSpeaking = speaking
+            if (speaking) {
+                mainHandler.removeCallbacks(restartStandbyRunnable)
+                if (!isPushToTalkActive) {
+                    _isListening.value = false
+                    runCatching { speechRecognizer?.cancel() }
+                }
+            } else if (wakeWordEnabled && isAppForeground && !isPushToTalkActive) {
+                scheduleStandbyRestart(700L)
+            }
+        }
+    }
+
+    fun setForeground(foreground: Boolean) {
+        mainHandler.post {
+            isAppForeground = foreground
+            mainHandler.removeCallbacks(restartStandbyRunnable)
+            if (!foreground) {
+                isPushToTalkActive = false
+                _isListening.value = false
+                _partialTranscript.value = ""
+                runCatching { speechRecognizer?.cancel() }
+            } else if (wakeWordEnabled && !isPushToTalkActive && !isEvaSpeaking) {
+                scheduleStandbyRestart(600L)
+            }
         }
     }
 
     fun destroy() {
+        isDestroyed = true
         mainHandler.post {
-            keepRunning = false
-            mainHandler.removeCallbacks(restartRunnable)
-            stopRecognizerInternal()
+            mainHandler.removeCallbacks(restartStandbyRunnable)
+            isPushToTalkActive = false
+            _isListening.value = false
+            _partialTranscript.value = ""
+            runCatching {
+                speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
+            }
+            speechRecognizer = null
         }
     }
 
-    private fun stopRecognizerInternal() {
-        runCatching {
-            recognizer?.cancel()
-            recognizer?.destroy()
+    private fun ensureRecognizer(): SpeechRecognizer? {
+        if (speechRecognizer == null && SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+                setRecognitionListener(recognitionListener)
+            }
         }
-        recognizer = null
+        return speechRecognizer
     }
 
-    private fun scheduleRestart(delayMs: Long) {
-        mainHandler.removeCallbacks(restartRunnable)
-        if (keepRunning && !isPausedExternally && hasMicPermission()) {
-            mainHandler.postDelayed(restartRunnable, delayMs)
-        }
-    }
-
-    private fun beginRecognitionInternal() {
-        if (isPausedExternally) return
-        if (!hasMicPermission()) {
-            stopAllInternal()
-            onPermissionRevoked()
+    private fun startRecognizerInternal(localeTag: String, forPushToTalk: Boolean) {
+        if (isDestroyed || !isAppForeground) return
+        val recognizer = ensureRecognizer() ?: run {
+            if (forPushToTalk) {
+                isPushToTalkActive = false
+                _isListening.value = false
+                onVoiceError("Voice input unavailable.")
+            }
             return
         }
-        stopRecognizerInternal()
-        val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
-        if (sr == null) {
-            _state.value = SpeechListeningState.UNAVAILABLE
-            return
-        }
-        recognizer = sr
-        sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
-                _state.value = when {
-                    isDirectCapture -> SpeechListeningState.DIRECT_COMMAND
-                    awaitNextAsCommand -> SpeechListeningState.WAKE_ARMED
-                    else -> SpeechListeningState.STANDBY_WAKE
-                }
-            }
-
-            override fun onBeginningOfSpeech() {}
-
-            override fun onRmsChanged(rmsdB: Float) {
-                val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                _rmsLevel.value = normalized
-            }
-
-            override fun onBufferReceived(buffer: ByteArray?) {}
-
-            override fun onEndOfSpeech() {
-                _rmsLevel.value = 0f
-            }
-
-            override fun onError(error: Int) {
-                _rmsLevel.value = 0f
-                EvaLogger.info("SPEECH", "recognizer_error", "code" to error)
-                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                    stopAllInternal()
-                    onPermissionRevoked()
-                    return
-                }
-                if (isDirectCapture) {
-                    isDirectCapture = false
-                    awaitNextAsCommand = false
-                    _partialText.value = ""
-                    if (keepRunning && !isPausedExternally) {
-                        _state.value = SpeechListeningState.STANDBY_WAKE
-                        scheduleRestart(600L)
-                    } else {
-                        _state.value = SpeechListeningState.IDLE
-                    }
-                    return
-                }
-
-                val backoffMs = when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 500L
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1_200L
-                    else -> 1_500L
-                }
-                scheduleRestart(backoffMs)
-            }
-
-            override fun onResults(results: Bundle?) {
-                _rmsLevel.value = 0f
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val spoken = matches?.firstOrNull()?.trim().orEmpty()
-                _partialText.value = ""
-
-                if (spoken.isNotEmpty()) {
-                    val now = System.currentTimeMillis()
-                    val normalized = spoken.lowercase()
-                    val isDuplicateCallback = normalized == lastFinalTranscript && (now - lastFinalAtMs) < 1_500L
-                    if (!isDuplicateCallback) {
-                        lastFinalTranscript = normalized
-                        lastFinalAtMs = now
-                        handleFinalTranscript(spoken)
-                    } else {
-                        EvaLogger.info("SPEECH", "suppressed_duplicate_callback")
-                    }
-                }
-
-                if (isDirectCapture) {
-                    isDirectCapture = false
-                    awaitNextAsCommand = false
-                    if (keepRunning && !isPausedExternally) {
-                        _state.value = SpeechListeningState.STANDBY_WAKE
-                        scheduleRestart(650L)
-                    } else {
-                        _state.value = SpeechListeningState.IDLE
-                    }
-                } else {
-                    scheduleRestart(450L)
-                }
-            }
-
-            override fun onPartialResults(partialResults: Bundle?) {
-                val partial = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    ?.trim()
-                    .orEmpty()
-                if (partial.isNotEmpty()) {
-                    _partialText.value = partial
-                }
-            }
-
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lastLocaleTag)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lastLocaleTag)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-        }
-        runCatching { sr.startListening(intent) }.onFailure { err ->
-            EvaLogger.warn("SPEECH", "start_listening_failed", throwable = err)
-            scheduleRestart(1500L)
-        }
-    }
-
-    private fun handleFinalTranscript(transcript: String) {
-        val cleanedNormalized = stripWakeWord(transcript).lowercase().trim()
-        if (cleanedNormalized in stopVoiceCommands || transcript.lowercase().trim() in stopVoiceCommands) {
-            awaitNextAsCommand = false
-            isDirectCapture = false
-            onStopVoiceRequested()
-            return
-        }
-
-        if (isDirectCapture || awaitNextAsCommand) {
-            awaitNextAsCommand = false
-            isDirectCapture = false
-            val cleaned = stripWakeWord(transcript).ifBlank { transcript }
-            onCommandCaptured(cleaned)
-            return
-        }
-
-        val wakeMatch = findWakeWordMatch(transcript)
-        if (wakeMatch != null) {
-            onWakeTriggered()
-            val afterWake = transcript.substring(wakeMatch.range.last + 1)
-                .trimStart(',', ' ', '.', '!', '?', ':', '-')
-                .trim()
-            if (afterWake.isNotEmpty()) {
-                if (afterWake.lowercase() in stopVoiceCommands) {
-                    onStopVoiceRequested()
-                } else {
-                    onCommandCaptured(afterWake)
-                }
-            } else {
-                awaitNextAsCommand = true
-                _state.value = SpeechListeningState.WAKE_ARMED
+            if (forPushToTalk) {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
             }
-        } else {
-            onContinuousSpeechLine(transcript)
+        }
+
+        runCatching {
+            recognizer.cancel()
+            recognizer.startListening(intent)
+            _isListening.value = forPushToTalk
+        }.onFailure { err ->
+            EvaLogger.warn("SPEECH", "start_listening_failed", throwable = err)
+            isPushToTalkActive = false
+            _isListening.value = false
+            if (forPushToTalk) {
+                onVoiceError("Could not start microphone.")
+            } else if (wakeWordEnabled) {
+                scheduleStandbyRestart(2_500L)
+            }
         }
     }
 
-    private fun findWakeWordMatch(text: String): MatchResult? {
-        for (pattern in wakePatterns) {
-            val match = pattern.find(text)
-            if (match != null) return match
-        }
-        return null
+    private fun scheduleStandbyRestart(delayMs: Long) {
+        if (isDestroyed || !wakeWordEnabled || !isAppForeground || isPushToTalkActive || isEvaSpeaking) return
+        mainHandler.removeCallbacks(restartStandbyRunnable)
+        mainHandler.postDelayed(restartStandbyRunnable, delayMs)
     }
 
-    private fun stripWakeWord(text: String): String {
-        val match = findWakeWordMatch(text) ?: return text
-        return text.substring(match.range.last + 1)
-            .trimStart(',', ' ', '.', '!', '?', ':', '-')
-            .trim()
+    private val recognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (isPushToTalkActive) {
+                _isListening.value = true
+            }
+        }
+
+        override fun onBeginningOfSpeech() {
+            if (isPushToTalkActive) {
+                onUserStartedTalking()
+            }
+        }
+
+        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+        override fun onEndOfSpeech() {
+            if (isPushToTalkActive) {
+                _isListening.value = false
+            }
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            val snippet = matches?.firstOrNull()?.trim().orEmpty()
+            if (snippet.isNotEmpty() && isPushToTalkActive) {
+                _partialTranscript.value = snippet
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            val best = matches.firstOrNull()?.trim().orEmpty()
+            val wasPtt = isPushToTalkActive
+            isPushToTalkActive = false
+            _isListening.value = false
+            _partialTranscript.value = ""
+            consecutiveStandbyErrors = 0
+
+            if (wasPtt) {
+                if (best.isNotEmpty()) {
+                    onVoiceQueryCaptured(best)
+                }
+                if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
+                    scheduleStandbyRestart(1_200L)
+                }
+                return
+            }
+
+            // Standby wake-word mode
+            val wakeMatch = extractWakeWordCommand(matches)
+            if (wakeMatch != null) {
+                onUserStartedTalking()
+                if (wakeMatch.isNotBlank()) {
+                    onVoiceQueryCaptured(wakeMatch)
+                } else {
+                    // User only said "Hey Eva" — open active listening for the actual question
+                    startPushToTalk(currentLanguage)
+                    return
+                }
+            }
+
+            if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
+                scheduleStandbyRestart(1_000L)
+            }
+        }
+
+        override fun onError(error: Int) {
+            val wasPtt = isPushToTalkActive
+            _isListening.value = false
+            _partialTranscript.value = ""
+
+            // Fallback from hi-IN to en-IN once if language pack/recognition failed in PTT mode
+            if (wasPtt && !triedLocaleFallback && currentLanguage.speechLocaleTag == "hi-IN" &&
+                (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                    error == SpeechRecognizer.ERROR_NO_MATCH)
+            ) {
+                if (error != SpeechRecognizer.ERROR_NO_MATCH) {
+                    triedLocaleFallback = true
+                    EvaLogger.info("SPEECH", "fallback_to_en_in", "error" to error)
+                    startRecognizerInternal(localeTag = "en-IN", forPushToTalk = true)
+                    return
+                }
+            }
+
+            isPushToTalkActive = false
+
+            if (wasPtt) {
+                if (error != SpeechRecognizer.ERROR_NO_MATCH &&
+                    error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
+                    error != SpeechRecognizer.ERROR_CLIENT
+                ) {
+                    EvaLogger.warn("SPEECH", "ptt_error", "code" to error)
+                    onVoiceError(mapErrorCode(error))
+                }
+                if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
+                    scheduleStandbyRestart(1_200L)
+                }
+            } else if (wakeWordEnabled && isAppForeground && !isEvaSpeaking) {
+                consecutiveStandbyErrors = (consecutiveStandbyErrors + 1).coerceAtMost(6)
+                val backoff = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 900L
+                    else -> 1_500L * consecutiveStandbyErrors
+                }
+                scheduleStandbyRestart(backoff)
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    }
+
+    companion object {
+        private val WAKE_WORD_REGEX = Regex(
+            pattern = "(?iu)(?:^|[\\s,?!।])(?:hey|hi|ok|okay|hello|हे|हाय)?\\s*(?:eva|eeva|iva|ईवा|एवा)(?=$|[\\s,?!।])[,\\s]*",
+            options = setOf(RegexOption.IGNORE_CASE)
+        )
+
+        /**
+         * Returns the trailing question if a wake word was spoken (or empty string if only "Hey Eva" was heard),
+         * or null if no wake word appeared in any hypothesis.
+         */
+        fun extractWakeWordCommand(candidates: List<String>): String? {
+            for (candidate in candidates) {
+                val match = WAKE_WORD_REGEX.find(candidate) ?: continue
+                return candidate.substring(match.range.last + 1).trim()
+            }
+            return null
+        }
+
+        private fun mapErrorCode(code: Int): String = when (code) {
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission needed."
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error while listening."
+            SpeechRecognizer.ERROR_AUDIO -> "Audio recording issue."
+            else -> "Couldn't hear that clearly."
+        }
     }
 }

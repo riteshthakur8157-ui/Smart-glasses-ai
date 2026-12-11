@@ -1,21 +1,15 @@
 package com.example
 
 import android.app.Application
-import com.example.ai.FirebaseInitManager
 import com.example.diagnostics.EvaLogger
 
+/**
+ * Application entry point for Eva Smart Glasses.
+ * Uses Gemini Developer API (REST) directly with no Firebase dependencies.
+ */
 class EvaApplication : Application() {
-
     override fun onCreate() {
         super.onCreate()
-        val initialized = FirebaseInitManager.initializeIfNeeded(applicationContext)
-        EvaLogger.info(
-            "APP",
-            "application_on_create",
-            "firebaseInitialized" to initialized,
-            "pkg" to packageName
-        )
-        // NOTE: Firebase App Check must remain in MainActivity.onCreate() so it can read
-        // the launch Intent extra (FIREBASE_APPCHECK_DEBUG_TOKEN) synchronously before install.
+        EvaLogger.info("APP", "created", "engine" to "gemini_developer_rest_api")
     }
 }

@@ -1,364 +1,388 @@
 package com.example.ai
 
-import android.graphics.Bitmap
 import android.util.Base64
 import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
-
-data class ConnectionTestResult(
-    val success: Boolean,
-    val message: String,
-    val latencyMs: Long,
-    val discoveredModels: List<String> = emptyList(),
-    val modelAvailable: Boolean = false
-)
 
 /**
- * Direct REST client for Gemini Developer API (v1beta).
- * Strictly separated from Firebase AI Logic and passes API key only via x-goog-api-key header.
+ * Pure REST client for the Gemini Developer API (generativelanguage.googleapis.com/v1beta).
+ * Supports:
+ * - ListModels discovery for automatic model verification and fallback
+ * - Multimodal JSON vision/chat generation (gemini-2.5-flash / gemini-2.5-flash-lite)
+ * - Gemini native TTS PCM synthesis (gemini-2.5-flash-preview-tts, 24 kHz 16-bit mono)
  */
 class GeminiDeveloperApiClient(
-    private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta"
+    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val connectTimeoutMs: Int = 10_000,
+    private val readTimeoutMs: Int = 22_000
 ) {
+    companion object {
+        const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    }
 
-    suspend fun generateContentJson(
-        apiKey: String,
-        modelId: String,
-        systemInstruction: String,
-        userPrompt: String,
-        cameraFrame: Bitmap?,
-        temperature: Float,
-        maxOutputTokens: Int,
-        timeoutSeconds: Int,
-        schemaJson: JSONObject
-    ): String = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
-            throw EvaMissingApiKeyException()
-        }
-        val cleanModel = modelId.trim().removePrefix("models/")
-        val encodedModel = URLEncoder.encode(cleanModel, "UTF-8")
-        val endpoint = "$baseUrl/models/$encodedModel:generateContent"
+    suspend fun listAvailableModels(apiKey: String): Set<String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) throw EvaMissingApiKeyException()
 
-        val partsArray = JSONArray()
-        if (cameraFrame != null && !cameraFrame.isRecycled && cameraFrame.width > 0 && cameraFrame.height > 0) {
-            val jpegBytes = ByteArrayOutputStream().use { out ->
-                cameraFrame.compress(Bitmap.CompressFormat.JPEG, 82, out)
-                out.toByteArray()
+        val endpoint = "$baseUrl/models?pageSize=100"
+        val responseBody = executeHttp(
+            urlString = endpoint,
+            method = "GET",
+            apiKey = cleanKey,
+            bodyJson = null,
+            modelLabel = "list_models"
+        )
+        val root = JSONObject(responseBody)
+        val modelsArray = root.optJSONArray("models") ?: return@withContext emptySet()
+        val names = LinkedHashSet<String>(modelsArray.length())
+        for (i in 0 until modelsArray.length()) {
+            val item = modelsArray.optJSONObject(i) ?: continue
+            val rawName = item.optString("name", "").trim()
+            if (rawName.isNotEmpty()) {
+                names.add(rawName.removePrefix("models/"))
             }
-            val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-            partsArray.put(
+        }
+        names
+    }
+
+    suspend fun generateVisionJson(
+        apiKey: String,
+        modelName: String,
+        systemPrompt: String,
+        userPrompt: String,
+        jpegBytes: ByteArray? = null,
+        history: List<ConversationTurn> = emptyList(),
+        temperature: Double = 0.3
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) throw EvaMissingApiKeyException()
+
+        val payload = buildVisionRequestPayload(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            jpegBytes = jpegBytes,
+            history = history,
+            temperature = temperature
+        )
+
+        val endpoint = "$baseUrl/models/$modelName:generateContent"
+        val responseBody = executeHttp(
+            urlString = endpoint,
+            method = "POST",
+            apiKey = cleanKey,
+            bodyJson = payload.toString(),
+            modelLabel = modelName
+        )
+
+        extractTextCandidate(responseBody)
+    }
+
+    /**
+     * Synthesizes natural female speech via Gemini TTS (`gemini-2.5-flash-preview-tts`).
+     * Returns raw 24 kHz, 16-bit signed little-endian mono PCM audio bytes.
+     */
+    suspend fun synthesizeSpeechPcm(
+        apiKey: String,
+        modelName: String,
+        text: String,
+        voiceName: String = EvaModels.PRIMARY_TTS_VOICE
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) throw EvaMissingApiKeyException()
+
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put(
+                            "parts",
+                            JSONArray().put(
+                                JSONObject().put(
+                                    "text",
+                                    "Speak this naturally and warmly in one smooth voice: $text"
+                                )
+                            )
+                        )
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put(
+                        "speechConfig",
+                        JSONObject().put(
+                            "voiceConfig",
+                            JSONObject().put(
+                                "prebuiltVoiceConfig",
+                                JSONObject().put("voiceName", voiceName)
+                            )
+                        )
+                    )
+                }
+            )
+        }
+
+        val endpoint = "$baseUrl/models/$modelName:generateContent"
+        val responseBody = executeHttp(
+            urlString = endpoint,
+            method = "POST",
+            apiKey = cleanKey,
+            bodyJson = payload.toString(),
+            modelLabel = modelName
+        )
+
+        extractAudioPcmBytes(responseBody)
+    }
+
+    internal fun buildVisionRequestPayload(
+        systemPrompt: String,
+        userPrompt: String,
+        jpegBytes: ByteArray?,
+        history: List<ConversationTurn>,
+        temperature: Double
+    ): JSONObject {
+        val contents = JSONArray()
+
+        // Include recent voice Q&A exchanges for follow-ups like "और ये?"
+        for (turn in history) {
+            if (turn.userText.isNotBlank()) {
+                contents.put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", turn.userText)))
+                    }
+                )
+            }
+            if (turn.assistantSpeech.isNotBlank()) {
+                contents.put(
+                    JSONObject().apply {
+                        put("role", "model")
+                        put("parts", JSONArray().put(JSONObject().put("text", turn.assistantSpeech)))
+                    }
+                )
+            }
+        }
+
+        val currentParts = JSONArray()
+        if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+            val base64Image = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+            currentParts.put(
                 JSONObject().put(
                     "inline_data",
-                    JSONObject()
-                        .put("mime_type", "image/jpeg")
-                        .put("data", b64)
+                    JSONObject().apply {
+                        put("mime_type", "image/jpeg")
+                        put("data", base64Image)
+                    }
                 )
             )
         }
-        partsArray.put(JSONObject().put("text", userPrompt))
+        currentParts.put(JSONObject().put("text", userPrompt))
 
-        val payload = JSONObject()
-            .put(
+        contents.put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", currentParts)
+            }
+        )
+
+        return JSONObject().apply {
+            put(
                 "system_instruction",
                 JSONObject().put(
                     "parts",
-                    JSONArray().put(JSONObject().put("text", systemInstruction))
+                    JSONArray().put(JSONObject().put("text", systemPrompt))
                 )
             )
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", partsArray)
-                )
-            )
-            .put(
+            put("contents", contents)
+            put(
                 "generationConfig",
-                JSONObject()
-                    .put("temperature", temperature.toDouble())
-                    .put("maxOutputTokens", maxOutputTokens)
-                    .put("responseMimeType", "application/json")
-                    .put("responseSchema", schemaJson)
-            )
-
-        val timeoutMs = timeoutSeconds.coerceIn(10, 60) * 1000
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = minOf(15_000, timeoutMs)
-            readTimeout = timeoutMs
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            setRequestProperty("x-goog-api-key", apiKey)
-        }
-
-        try {
-            conn.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val rawBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-            if (code !in 200..299) {
-                throw mapHttpError(code, rawBody, cleanModel)
-            }
-
-            val root = JSONObject(rawBody)
-            val promptFeedback = root.optJSONObject("promptFeedback")
-            val blockReason = promptFeedback?.optString("blockReason", "")?.trim().orEmpty()
-            if (blockReason.isNotEmpty()) {
-                throw EvaDeveloperApiException(
-                    httpStatus = code,
-                    message = "Request blocked by safety filters ($blockReason).",
-                    isTransient = false
-                )
-            }
-
-            val candidates = root.optJSONArray("candidates")
-            if (candidates == null || candidates.length() == 0) {
-                throw EvaInvalidResponseException("Gemini Developer API returned no response candidates.")
-            }
-            val first = candidates.getJSONObject(0)
-            val finishReason = first.optString("finishReason", "")
-            if (finishReason == "SAFETY" || finishReason == "RECITATION") {
-                throw EvaDeveloperApiException(
-                    httpStatus = code,
-                    message = "Response filtered ($finishReason). Rephrase and retry.",
-                    isTransient = false
-                )
-            }
-
-            val contentObj = first.optJSONObject("content")
-            val parts = contentObj?.optJSONArray("parts")
-            val text = buildString {
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        val t = parts.getJSONObject(i).optString("text", "")
-                        if (t.isNotEmpty()) append(t)
-                    }
+                JSONObject().apply {
+                    put("temperature", temperature)
+                    put("responseMimeType", "application/json")
+                    put("responseSchema", buildEvaResponseSchema())
                 }
-            }
-            if (text.isBlank()) {
-                throw EvaInvalidResponseException("Gemini Developer API returned empty response text.")
-            }
-            text
-        } finally {
-            conn.disconnect()
+            )
         }
     }
 
-    suspend fun testConnection(
+    private fun buildEvaResponseSchema(): JSONObject {
+        val objectItemSchema = JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().apply {
+                    put("label", JSONObject().put("type", "STRING"))
+                    put(
+                        "box_2d",
+                        JSONObject().apply {
+                            put("type", "ARRAY")
+                            put("items", JSONObject().put("type", "INTEGER"))
+                        }
+                    )
+                }
+            )
+            put("required", JSONArray().put("label").put("box_2d"))
+        }
+
+        return JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().apply {
+                    put("speech", JSONObject().put("type", "STRING"))
+                    put("caption", JSONObject().put("type", "STRING"))
+                    put(
+                        "objects",
+                        JSONObject().apply {
+                            put("type", "ARRAY")
+                            put("items", objectItemSchema)
+                        }
+                    )
+                    put(
+                        "safety_alert",
+                        JSONObject().apply {
+                            put("type", "STRING")
+                            put("nullable", true)
+                        }
+                    )
+                }
+            )
+            put(
+                "required",
+                JSONArray().put("speech").put("caption").put("objects").put("safety_alert")
+            )
+        }
+    }
+
+    private fun executeHttp(
+        urlString: String,
+        method: String,
         apiKey: String,
-        selectedModelId: String,
-        timeoutSeconds: Int = 15
-    ): ConnectionTestResult = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
-            return@withContext ConnectionTestResult(
-                success = false,
-                message = "No API key saved. Enter a Gemini Developer API key first.",
-                latencyMs = 0L,
-                modelAvailable = false
-            )
-        }
-
-        val startMs = System.currentTimeMillis()
-        val timeoutMs = timeoutSeconds.coerceIn(10, 30) * 1000
-        val conn = (URL("$baseUrl/models?pageSize=50").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = minOf(12_000, timeoutMs)
-            readTimeout = timeoutMs
+        bodyJson: String?,
+        modelLabel: String
+    ): String {
+        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             setRequestProperty("x-goog-api-key", apiKey)
+            setRequestProperty("Accept", "application/json")
+            if (bodyJson != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
         }
 
         try {
-            val code = conn.responseCode
-            val latency = System.currentTimeMillis() - startMs
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val rawBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-            if (code !in 200..299) {
-                val mapped = mapHttpError(code, rawBody, selectedModelId)
-                EvaLogger.warn("DEV_API", "test_connection_failed", "http" to code, "latencyMs" to latency)
-                return@withContext ConnectionTestResult(
-                    success = false,
-                    message = mapped.message,
-                    latencyMs = latency,
-                    modelAvailable = false
-                )
-            }
-
-            val root = JSONObject(rawBody)
-            val modelsArr = root.optJSONArray("models")
-            val generateModels = buildList {
-                if (modelsArr != null) {
-                    for (i in 0 until modelsArr.length()) {
-                        val obj = modelsArr.getJSONObject(i)
-                        val name = obj.optString("name", "").removePrefix("models/").trim()
-                        val methods = obj.optJSONArray("supportedGenerationMethods")
-                        var supportsGen = false
-                        if (methods != null) {
-                            for (m in 0 until methods.length()) {
-                                if (methods.optString(m) == "generateContent") {
-                                    supportsGen = true
-                                    break
-                                }
-                            }
-                        }
-                        if (name.isNotBlank() && supportsGen) {
-                            add(name)
-                        }
-                    }
+            if (bodyJson != null) {
+                connection.outputStream.use { os ->
+                    os.write(bodyJson.toByteArray(Charsets.UTF_8))
                 }
             }
 
-            val targetClean = selectedModelId.trim().removePrefix("models/")
-            val hasModel = generateModels.any { it.equals(targetClean, ignoreCase = true) }
-            val statusMessage = if (hasModel) {
-                "Connected (${latency}ms) · Model $targetClean available"
-            } else {
-                "Connected (${latency}ms) · Warning: $targetClean not listed in key's models"
-            }
-            EvaLogger.info("DEV_API", "test_connection_ok", "latencyMs" to latency, "modelCount" to generateModels.size)
+            val statusCode = connection.responseCode
+            val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
 
-            ConnectionTestResult(
-                success = true,
-                message = statusMessage,
-                latencyMs = latency,
-                discoveredModels = generateModels,
-                modelAvailable = hasModel
+            if (statusCode in 200..299) {
+                return body
+            }
+
+            val apiMessage = parseApiErrorMessage(body)
+            EvaLogger.warn(
+                "GEMINI_REST",
+                "http_error",
+                "code" to statusCode,
+                "model" to modelLabel,
+                "msg" to apiMessage
             )
-        } catch (e: Exception) {
-            val latency = System.currentTimeMillis() - startMs
-            EvaLogger.error("DEV_API", "test_connection_error", throwable = e)
-            ConnectionTestResult(
-                success = false,
-                message = EvaAiErrorClassifier.formatUserErrorMessage(e),
-                latencyMs = latency,
-                modelAvailable = false
-            )
+
+            when (statusCode) {
+                401, 403 -> throw EvaApiKeyRejectedException(
+                    httpCode = statusCode,
+                    message = "Gemini API key rejected (HTTP $statusCode): $apiMessage"
+                )
+                400 -> {
+                    val lower = apiMessage.lowercase()
+                    if (lower.contains("api key") || lower.contains("api_key")) {
+                        throw EvaApiKeyRejectedException(
+                            httpCode = 400,
+                            message = "Invalid Gemini API key: $apiMessage"
+                        )
+                    }
+                    throw IOException("Gemini API request error (HTTP 400): $apiMessage")
+                }
+                404 -> throw EvaModelUnavailableException(
+                    modelName = modelLabel,
+                    message = "Model '$modelLabel' is unavailable (HTTP 404): $apiMessage"
+                )
+                429 -> throw EvaRateLimitException("Gemini API rate limit (HTTP 429): $apiMessage")
+                else -> throw IOException("Gemini API HTTP $statusCode: $apiMessage")
+            }
         } finally {
-            conn.disconnect()
+            connection.disconnect()
         }
     }
 
-    private fun mapHttpError(code: Int, rawBody: String, modelId: String): EvaDeveloperApiException {
-        val apiMsg = runCatching {
-            JSONObject(rawBody).optJSONObject("error")?.optString("message", "").orEmpty()
-        }.getOrDefault("").let(EvaLogger::redact)
+    internal fun extractTextCandidate(responseJson: String): String {
+        val root = JSONObject(responseJson)
+        val candidates = root.optJSONArray("candidates")
+            ?: throw EvaInvalidResponseException("Gemini response had no candidates.")
+        val first = candidates.optJSONObject(0)
+            ?: throw EvaInvalidResponseException("Gemini candidates array was empty.")
+        val parts = first.optJSONObject("content")?.optJSONArray("parts")
+            ?: throw EvaInvalidResponseException("Gemini candidate had no content parts.")
 
-        return when (code) {
-            400 -> EvaDeveloperApiException(
-                httpStatus = code,
-                message = if (apiMsg.contains("API_KEY_INVALID", ignoreCase = true) || apiMsg.contains("API key", ignoreCase = true)) {
-                    "Invalid Gemini Developer API key. Verify your key in EVA Settings."
-                } else {
-                    apiMsg.ifBlank { "Invalid request to Gemini Developer API (HTTP 400)." }
-                },
-                isTransient = false
-            )
-            401, 403 -> EvaDeveloperApiException(
-                httpStatus = code,
-                message = "API key rejected (HTTP $code). Verify key permissions and Generative Language API access.",
-                isTransient = false
-            )
-            404 -> EvaDeveloperApiException(
-                httpStatus = code,
-                message = "Model '$modelId' was not found on Gemini Developer API (HTTP 404). Choose another model in Settings.",
-                isTransient = false
-            )
-            429 -> EvaDeveloperApiException(
-                httpStatus = code,
-                message = "Gemini Developer API quota/rate limit exceeded (HTTP 429). Wait and retry.",
-                isTransient = true
-            )
-            500, 502, 503, 504 -> EvaDeveloperApiException(
-                httpStatus = code,
-                message = "Gemini Developer API temporarily unavailable (HTTP $code). Retry shortly.",
-                isTransient = true
-            )
-            else -> EvaDeveloperApiException(
-                httpStatus = code,
-                message = apiMsg.ifBlank { "Gemini Developer API error (HTTP $code)." },
-                isTransient = false
-            )
+        val text = buildString {
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val t = part.optString("text", "")
+                if (t.isNotEmpty()) append(t)
+            }
+        }.trim()
+
+        if (text.isEmpty()) {
+            throw EvaInvalidResponseException("Gemini response candidate text was empty.")
         }
+        return text
     }
 
-    companion object {
-        fun buildHudRestSchema(): JSONObject = JSONObject(
-            """
-            {
-              "type": "OBJECT",
-              "properties": {
-                "mode": {
-                  "type": "STRING",
-                  "enum": ["vision", "conversate", "translate", "teleprompt", "navigate", "weather", "notes", "dashboard"]
-                },
-                "bounding_box": {
-                  "type": "ARRAY",
-                  "nullable": true,
-                  "items": { "type": "NUMBER" }
-                },
-                "object_label": { "type": "STRING", "nullable": true },
-                "hud_title": { "type": "STRING" },
-                "hud_lines": {
-                  "type": "ARRAY",
-                  "items": { "type": "STRING" }
-                },
-                "vision_details": {
-                  "type": "OBJECT",
-                  "nullable": true,
-                  "properties": {
-                    "main_object": { "type": "STRING", "nullable": true },
-                    "other_objects": {
-                      "type": "ARRAY",
-                      "nullable": true,
-                      "items": { "type": "STRING" }
-                    },
-                    "description": { "type": "STRING", "nullable": true },
-                    "position": { "type": "STRING", "nullable": true },
-                    "visible_text": { "type": "STRING", "nullable": true },
-                    "scene": { "type": "STRING", "nullable": true },
-                    "safety": { "type": "STRING", "nullable": true }
-                  }
-                },
-                "device_action": {
-                  "type": "OBJECT",
-                  "properties": {
-                    "type": {
-                      "type": "STRING",
-                      "enum": ["save_note", "start_recording", "stop_recording", "open_navigation", "clear_hud", "none"]
-                    },
-                    "payload": { "type": "STRING" }
-                  },
-                  "required": ["type", "payload"]
-                },
-                "spoken_reply": { "type": "STRING" }
-              },
-              "required": ["mode", "hud_title", "hud_lines", "device_action", "spoken_reply"]
-            }
-            """.trimIndent()
-        )
+    internal fun extractAudioPcmBytes(responseJson: String): ByteArray {
+        val root = JSONObject(responseJson)
+        val candidates = root.optJSONArray("candidates")
+            ?: throw EvaInvalidResponseException("Gemini TTS response had no candidates.")
+        val first = candidates.optJSONObject(0)
+            ?: throw EvaInvalidResponseException("Gemini TTS candidates array was empty.")
+        val parts = first.optJSONObject("content")?.optJSONArray("parts")
+            ?: throw EvaInvalidResponseException("Gemini TTS candidate had no parts.")
 
-        fun buildTelepromptRestSchema(): JSONObject = JSONObject(
-            """
-            {
-              "type": "OBJECT",
-              "properties": {
-                "title": { "type": "STRING" },
-                "body": { "type": "STRING" }
-              },
-              "required": ["title", "body"]
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            val inlineData = part.optJSONObject("inlineData")
+                ?: part.optJSONObject("inline_data")
+                ?: continue
+            val b64 = inlineData.optString("data", "").trim()
+            if (b64.isNotEmpty()) {
+                val decoded = Base64.decode(b64, Base64.DEFAULT)
+                if (decoded.isNotEmpty()) return decoded
             }
-            """.trimIndent()
-        )
+        }
+        throw EvaInvalidResponseException("Gemini TTS response contained no inline PCM audio.")
+    }
+
+    private fun parseApiErrorMessage(body: String): String {
+        return runCatching {
+            JSONObject(body).optJSONObject("error")?.optString("message")
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: body.take(160).ifBlank { "Unknown error" }
     }
 }
