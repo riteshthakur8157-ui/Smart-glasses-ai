@@ -52,10 +52,15 @@ data class EvaSettings(
     val voiceEnabled: Boolean = true,
     val wakeWordEnabled: Boolean = true,
     val showBoxes: Boolean = true,
-    val liveAudioEnabled: Boolean = true,
+    val liveAudioEnabled: Boolean = false,
     val translateSource: String = "Hinglish",
     val translateTarget: String = "English",
-    val permissionRationaleShown: Boolean = false
+    val permissionRationaleShown: Boolean = false,
+    val setupCompleted: Boolean = false,
+    val localOnlyMode: Boolean = false,
+    val ttsVoiceName: String? = null,
+    val ttsSpeechRate: Float = 0.97f,
+    val ttsPitch: Float = 1.0f
 )
 
 /**

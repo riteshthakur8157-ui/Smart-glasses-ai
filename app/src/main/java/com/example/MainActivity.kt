@@ -55,13 +55,13 @@ class MainActivity : ComponentActivity() {
                     viewModel.refreshPermissions()
                 }
 
-                // One-time permission prompt after API key is configured (Camera + Mic + optional Location)
+                // One-time permission prompt after entering HUD from Model Setup (works 100% offline without API key!)
                 LaunchedEffect(
-                    uiState.hasApiKey,
+                    uiState.showSetupScreen,
                     uiState.permissions.requiredGranted,
                     uiState.settings.permissionRationaleShown
                 ) {
-                    if (uiState.hasApiKey &&
+                    if (!uiState.showSetupScreen &&
                         !uiState.permissions.requiredGranted &&
                         !hasPromptedInitialPermissions &&
                         uiState.settings.permissionRationaleShown
@@ -89,11 +89,22 @@ class MainActivity : ComponentActivity() {
                 EvaGlassesHudScreen(
                     uiState = uiState,
                     frameHolder = viewModel.frameHolder,
+                    onLocalFrameReady = viewModel::onLocalCameraBitmap,
                     onTap = viewModel::onScreenTap,
                     onLongPress = viewModel::onScreenLongPress,
                     onToggleDebugLine = viewModel::toggleHiddenDebugLine,
                     onSwipeUpSettings = viewModel::openSettingsSheet,
                     onDismissSettings = viewModel::closeSettingsSheet,
+                    onOpenModelSetup = viewModel::openModelSetup,
+                    onContinueFromModelSetup = viewModel::continueFromModelSetup,
+                    onDownloadRequiredModels = viewModel::downloadRequiredModels,
+                    onPauseVisionPsy = viewModel::pauseVisionPsyDownload,
+                    onResumeVisionPsy = viewModel::resumeVisionPsyDownload,
+                    onCancelVisionPsy = viewModel::cancelVisionPsyDownload,
+                    onDeleteVisionPsy = viewModel::deleteVisionPsyWeights,
+                    onRunSelfTests = viewModel::runLocalModelsSelfTest,
+                    onConfirmSensitiveAction = viewModel::confirmPendingSensitiveAction,
+                    onCancelSensitiveAction = viewModel::cancelPendingSensitiveAction,
                     onSaveApiKey = viewModel::saveApiKey,
                     onClearApiKey = viewModel::clearApiKey,
                     onRequestPermissions = {
@@ -107,7 +118,11 @@ class MainActivity : ComponentActivity() {
                     onVoiceToggle = viewModel::updateVoiceEnabled,
                     onWakeWordToggle = viewModel::updateWakeWordEnabled,
                     onBoxesToggle = viewModel::updateShowBoxes,
-                    onLiveAudioToggle = viewModel::updateLiveAudioEnabled
+                    onLiveAudioToggle = viewModel::updateLiveAudioEnabled,
+                    onLocalOnlyToggle = viewModel::updateLocalOnlyMode,
+                    onTtsVoiceSelected = viewModel::updateTtsVoice,
+                    onTtsRateChanged = viewModel::updateTtsSpeechRate,
+                    onTtsPitchChanged = viewModel::updateTtsPitch
                 )
             }
         }

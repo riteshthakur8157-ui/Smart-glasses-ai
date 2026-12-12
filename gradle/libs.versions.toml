@@ -23,6 +23,9 @@ datastorePreferences = "1.1.7"
 robolectric = "4.16.1"
 secretsGradlePlugin = "2.0.1"
 okhttp = "4.12.0"
+mlkitObjectDetection = "17.0.2"
+mlkitImageLabeling = "17.0.9"
+mlkitTextDevanagari = "16.0.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -55,6 +58,9 @@ androidx-camera-core = { group = "androidx.camera", name = "camera-core", versio
 androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastorePreferences" }
 robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+mlkit-objectdetection = { group = "com.google.mlkit", name = "object-detection", version.ref = "mlkitObjectDetection" }
+mlkit-image-labeling = { group = "com.google.mlkit", name = "image-labeling", version.ref = "mlkitImageLabeling" }
+mlkit-text-devanagari = { group = "com.google.mlkit", name = "text-recognition-devanagari", version.ref = "mlkitTextDevanagari" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

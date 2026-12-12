@@ -1,5 +1,8 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.SystemClock
 import android.view.ViewGroup
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -14,6 +17,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -24,19 +28,30 @@ import com.example.diagnostics.EvaLogger
 import com.example.hardware.CameraFrameHolder
 import com.example.ui.theme.GlassesBlack
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
- * Full-screen rear CameraX preview (`FILL_CENTER`) with upright RGBA_8888 ImageAnalysis
- * feeding [CameraFrameHolder]. Unbinds cleanly and shuts down its executor on disposal.
+ * Full-screen rear CameraX preview (`FILL_CENTER`) with non-blocking ImageAnalysis:
+ * - Uses `STRATEGY_KEEP_ONLY_LATEST` so preview stays fluid and never lags behind.
+ * - Drops frames cleanly if the local ML worker is busy (`busyFlag`).
+ * - Respects adaptive throttle interval (`localAnalysisIntervalMs`) for battery/thermal safety.
+ * - Always closes every `ImageProxy` in `finally` and recycles intermediate bitmaps.
  */
 @Composable
 fun CameraBackgroundLayer(
     cameraGranted: Boolean,
     frameHolder: CameraFrameHolder,
+    localAnalysisIntervalMs: Long = 220L,
+    onLocalFrameReady: ((uprightBitmap: Bitmap, framesDropped: Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentIntervalMs by rememberUpdatedState(localAnalysisIntervalMs)
+    val currentLocalCallback by rememberUpdatedState(onLocalFrameReady)
 
     if (!cameraGranted) {
         Box(modifier = modifier.fillMaxSize().background(GlassesBlack))
@@ -44,6 +59,9 @@ fun CameraBackgroundLayer(
     }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val localWorkerBusy = remember { AtomicBoolean(false) }
+    val lastLocalDispatchedMs = remember { AtomicLong(0L) }
+    val droppedFramesCounter = remember { AtomicLong(0L) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
     DisposableEffect(Unit) {
@@ -83,7 +101,41 @@ fun CameraBackgroundLayer(
                         .also { analysis ->
                             analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                                 try {
+                                    // Always refresh CameraFrameHolder (internally rate-limited)
                                     frameHolder.updateFromImageProxy(imageProxy)
+
+                                    val callback = currentLocalCallback
+                                    val now = SystemClock.elapsedRealtime()
+                                    val interval = currentIntervalMs.coerceAtLeast(100L)
+                                    if (callback != null && (now - lastLocalDispatchedMs.get()) >= interval) {
+                                        if (localWorkerBusy.compareAndSet(false, true)) {
+                                            lastLocalDispatchedMs.set(now)
+                                            val rawBitmap = runCatching { imageProxy.toBitmap() }.getOrNull()
+                                            val rotation = imageProxy.imageInfo.rotationDegrees
+                                            if (rawBitmap != null) {
+                                                val upright = createCompactUprightBitmap(rawBitmap, rotation, maxEdge = 640)
+                                                if (!rawBitmap.isRecycled && upright !== rawBitmap) {
+                                                    rawBitmap.recycle()
+                                                }
+                                                if (upright != null) {
+                                                    try {
+                                                        callback(upright, droppedFramesCounter.get())
+                                                    } catch (err: Throwable) {
+                                                        EvaLogger.warn("CAMERA", "local_callback_failed", throwable = err)
+                                                        if (!upright.isRecycled) upright.recycle()
+                                                    } finally {
+                                                        localWorkerBusy.set(false)
+                                                    }
+                                                } else {
+                                                    localWorkerBusy.set(false)
+                                                }
+                                            } else {
+                                                localWorkerBusy.set(false)
+                                            }
+                                        } else {
+                                            droppedFramesCounter.incrementAndGet()
+                                        }
+                                    }
                                 } finally {
                                     imageProxy.close()
                                 }
@@ -103,7 +155,7 @@ fun CameraBackgroundLayer(
                         preview,
                         imageAnalysis
                     )
-                    EvaLogger.info("CAMERA", "bound_rear_camera")
+                    EvaLogger.info("CAMERA", "bound_rear_camera_local_pipeline")
                 }.onFailure { err ->
                     EvaLogger.error("CAMERA", "bind_failed", throwable = err)
                 }
@@ -136,4 +188,39 @@ fun CameraBackgroundLayer(
         },
         modifier = modifier.fillMaxSize().background(GlassesBlack)
     )
+}
+
+private fun createCompactUprightBitmap(source: Bitmap, rotationDegrees: Int, maxEdge: Int): Bitmap? {
+    if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
+    val longest = max(source.width, source.height)
+    val scale = if (longest > maxEdge) maxEdge.toFloat() / longest.toFloat() else 1f
+    val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
+
+    var scaled: Bitmap? = null
+    return try {
+        val base = if (scale < 1f) {
+            val w = (source.width * scale).roundToInt().coerceAtLeast(1)
+            val h = (source.height * scale).roundToInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(source, w, h, true).also { scaled = it }
+        } else {
+            source
+        }
+        val rotated = if (normalizedRotation != 0) {
+            val m = Matrix().apply { postRotate(normalizedRotation.toFloat()) }
+            Bitmap.createBitmap(base, 0, 0, base.width, base.height, m, true)
+        } else if (base === source) {
+            base.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            base
+        }
+        if (scaled != null && scaled !== rotated && !scaled!!.isRecycled) {
+            scaled!!.recycle()
+        }
+        rotated
+    } catch (_: Throwable) {
+        if (scaled != null && scaled !== source && !scaled!!.isRecycled) {
+            scaled!!.recycle()
+        }
+        null
+    }
 }

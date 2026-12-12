@@ -38,6 +38,7 @@ interface GlassesAudioInputBridge {
     val isListening: StateFlow<Boolean>
     val partialTranscript: StateFlow<String>
     val wakeWordState: StateFlow<String>
+    val micRmsNormalized: StateFlow<Float>
     fun startPushToTalk(language: EvaLanguage)
     fun cancelListening()
     fun setWakeWordEnabled(enabled: Boolean, language: EvaLanguage)
@@ -56,6 +57,7 @@ class PhoneAudioInputBridge(
     override val isListening: StateFlow<Boolean> get() = manager.isListening
     override val partialTranscript: StateFlow<String> get() = manager.partialTranscript
     override val wakeWordState: StateFlow<String> get() = manager.wakeWordState
+    override val micRmsNormalized: StateFlow<Float> get() = manager.micRmsNormalized
     override fun startPushToTalk(language: EvaLanguage) = manager.startPushToTalk(language)
     override fun cancelListening() = manager.cancelListening()
     override fun setWakeWordEnabled(enabled: Boolean, language: EvaLanguage) = manager.setWakeWordEnabled(enabled, language)
@@ -71,6 +73,11 @@ class PhoneAudioInputBridge(
 interface GlassesAudioOutputBridge {
     val sourceName: String
     val isSpeaking: StateFlow<Boolean>
+    val availableOfflineVoices: StateFlow<List<com.example.hardware.LocalVoiceInfo>>
+    val offlineVoiceHealth: StateFlow<com.example.hardware.LocalTtsHealth>
+    fun updateVoiceSettings(voiceName: String?, rate: Float, pitch: Float)
+    fun refreshOfflineVoices()
+    fun runSelfTest(): com.example.vision.ModelSelfTestResult
     fun speak(text: String, language: EvaLanguage, playAlertToneFirst: Boolean = false, onComplete: (() -> Unit)? = null)
     fun playWakeChime()
     fun playCommandAckChime()
@@ -85,8 +92,14 @@ interface GlassesAudioOutputBridge {
 class PhoneAudioOutputBridge(
     private val ttsManager: EvaTtsManager
 ) : GlassesAudioOutputBridge {
-    override val sourceName: String = "Phone Audio Output"
+    override val sourceName: String = "Phone Audio Output (Offline TTS)"
     override val isSpeaking: StateFlow<Boolean> get() = ttsManager.isSpeaking
+    override val availableOfflineVoices get() = ttsManager.availableOfflineVoices
+    override val offlineVoiceHealth get() = ttsManager.offlineVoiceHealth
+    override fun updateVoiceSettings(voiceName: String?, rate: Float, pitch: Float) =
+        ttsManager.updateVoiceSettings(voiceName, rate, pitch)
+    override fun refreshOfflineVoices() = ttsManager.refreshOfflineVoices()
+    override fun runSelfTest() = ttsManager.runSelfTest()
     override fun speak(text: String, language: EvaLanguage, playAlertToneFirst: Boolean, onComplete: (() -> Unit)?) =
         ttsManager.speak(text, language, playAlertToneFirst, onComplete)
     override fun playWakeChime() = ttsManager.playWakeChime()

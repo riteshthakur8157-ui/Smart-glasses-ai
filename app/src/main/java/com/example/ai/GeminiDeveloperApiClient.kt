@@ -108,6 +108,7 @@ class GeminiDeveloperApiClient(
         jpegBytes: ByteArray? = null,
         history: List<ConversationTurn> = emptyList(),
         temperature: Double = 0.3,
+        enableGoogleSearch: Boolean = false,
         onChunk: ((StreamingVisionChunk) -> Unit)? = null
     ): StreamingVisionOutcome = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
@@ -118,13 +119,18 @@ class GeminiDeveloperApiClient(
             userPrompt = userPrompt,
             jpegBytes = jpegBytes,
             history = history,
-            temperature = temperature
+            temperature = temperature,
+            enableGoogleSearch = enableGoogleSearch
         )
 
         val endpoint = "$baseUrl/models/$modelName:streamGenerateContent?alt=sse"
         val startMs = SystemClock.elapsedRealtime()
         var firstTokenMs = 0L
         val accumulated = StringBuilder()
+        var promptTokens = 0L
+        var candidateTokens = 0L
+        var totalTokens = 0L
+        val groundingSources = LinkedHashSet<String>()
 
         val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -161,6 +167,16 @@ class GeminiDeveloperApiClient(
                     val jsonStr = trimmed.removePrefix("data:").trim()
                     if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
 
+                    runCatching {
+                        val usage = extractUsageMetadata(jsonStr)
+                        if (usage.totalTokens > 0L) {
+                            promptTokens = usage.promptTokens
+                            candidateTokens = usage.candidateTokens
+                            totalTokens = usage.totalTokens
+                        }
+                        groundingSources.addAll(extractGroundingSources(jsonStr))
+                    }
+
                     val text = runCatching { extractTextPart(jsonStr) }.getOrNull()
                     if (!text.isNullOrEmpty()) {
                         val isFirst = firstTokenMs == 0L
@@ -188,7 +204,11 @@ class GeminiDeveloperApiClient(
             StreamingVisionOutcome(
                 fullRawText = finalString,
                 firstTokenLatencyMs = if (firstTokenMs > 0L) firstTokenMs else totalMs,
-                totalLatencyMs = totalMs
+                totalLatencyMs = totalMs,
+                promptTokens = promptTokens,
+                candidateTokens = candidateTokens,
+                totalTokens = totalTokens,
+                groundingSources = groundingSources.toList()
             )
         } finally {
             connection.disconnect()
@@ -202,17 +222,42 @@ class GeminiDeveloperApiClient(
         userPrompt: String,
         jpegBytes: ByteArray? = null,
         history: List<ConversationTurn> = emptyList(),
-        temperature: Double = 0.3
+        temperature: Double = 0.3,
+        enableGoogleSearch: Boolean = false
     ): String = withContext(Dispatchers.IO) {
+        generateVisionDetailed(
+            apiKey = apiKey,
+            modelName = modelName,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            jpegBytes = jpegBytes,
+            history = history,
+            temperature = temperature,
+            enableGoogleSearch = enableGoogleSearch
+        ).fullRawText
+    }
+
+    suspend fun generateVisionDetailed(
+        apiKey: String,
+        modelName: String,
+        systemPrompt: String,
+        userPrompt: String,
+        jpegBytes: ByteArray? = null,
+        history: List<ConversationTurn> = emptyList(),
+        temperature: Double = 0.3,
+        enableGoogleSearch: Boolean = false
+    ): StreamingVisionOutcome = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) throw EvaMissingApiKeyException()
 
+        val startMs = SystemClock.elapsedRealtime()
         val payload = buildVisionRequestPayload(
             systemPrompt = systemPrompt,
             userPrompt = userPrompt,
             jpegBytes = jpegBytes,
             history = history,
-            temperature = temperature
+            temperature = temperature,
+            enableGoogleSearch = enableGoogleSearch
         )
 
         val endpoint = "$baseUrl/models/$modelName:generateContent"
@@ -224,7 +269,18 @@ class GeminiDeveloperApiClient(
             modelLabel = modelName
         )
 
-        extractTextCandidate(responseBody)
+        val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+        val usage = runCatching { extractUsageMetadata(responseBody) }.getOrDefault(TokenUsage())
+        val sources = runCatching { extractGroundingSources(responseBody) }.getOrDefault(emptyList())
+        StreamingVisionOutcome(
+            fullRawText = extractTextCandidate(responseBody),
+            firstTokenLatencyMs = elapsed,
+            totalLatencyMs = elapsed,
+            promptTokens = usage.promptTokens,
+            candidateTokens = usage.candidateTokens,
+            totalTokens = usage.totalTokens,
+            groundingSources = sources
+        )
     }
 
     suspend fun synthesizeSpeechPcm(
@@ -289,7 +345,8 @@ class GeminiDeveloperApiClient(
         userPrompt: String,
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
-        temperature: Double
+        temperature: Double,
+        enableGoogleSearch: Boolean = false
     ): JSONObject {
         val contents = JSONArray()
 
@@ -343,11 +400,17 @@ class GeminiDeveloperApiClient(
                 )
             )
             put("contents", contents)
+            if (enableGoogleSearch) {
+                put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+            }
             put(
                 "generationConfig",
                 JSONObject().apply {
                     put("temperature", temperature)
-                    put("responseMimeType", "application/json")
+                    // Gemini API rejects responseMimeType=application/json combined with google_search tool
+                    if (!enableGoogleSearch) {
+                        put("responseMimeType", "application/json")
+                    }
                 }
             )
         }
@@ -489,12 +552,45 @@ class GeminiDeveloperApiClient(
         return sb.toString()
     }
 
+    internal fun extractUsageMetadata(jsonStr: String): TokenUsage {
+        val root = JSONObject(jsonStr)
+        val usage = root.optJSONObject("usageMetadata") ?: return TokenUsage()
+        return TokenUsage(
+            promptTokens = usage.optLong("promptTokenCount", 0L),
+            candidateTokens = usage.optLong("candidatesTokenCount", 0L),
+            totalTokens = usage.optLong("totalTokenCount", 0L)
+        )
+    }
+
+    internal fun extractGroundingSources(jsonStr: String): List<String> {
+        val root = JSONObject(jsonStr)
+        val candidates = root.optJSONArray("candidates") ?: return emptyList()
+        val first = candidates.optJSONObject(0) ?: return emptyList()
+        val meta = first.optJSONObject("groundingMetadata") ?: return emptyList()
+        val chunks = meta.optJSONArray("groundingChunks") ?: return emptyList()
+        val list = ArrayList<String>()
+        for (i in 0 until chunks.length()) {
+            val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
+            val title = web.optString("title", "").trim()
+            val uri = web.optString("uri", "").trim()
+            val label = title.ifBlank { uri }
+            if (label.isNotBlank()) list.add(label)
+        }
+        return list.distinct().take(4)
+    }
+
     private fun parseApiErrorMessage(body: String): String {
         return runCatching {
             JSONObject(body).optJSONObject("error")?.optString("message")
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: body.take(160).ifBlank { "Unknown error" }
     }
 }
+
+data class TokenUsage(
+    val promptTokens: Long = 0L,
+    val candidateTokens: Long = 0L,
+    val totalTokens: Long = 0L
+)
 
 data class StreamingVisionChunk(
     val incrementalText: String,
@@ -505,5 +601,9 @@ data class StreamingVisionChunk(
 data class StreamingVisionOutcome(
     val fullRawText: String,
     val firstTokenLatencyMs: Long,
-    val totalLatencyMs: Long
+    val totalLatencyMs: Long,
+    val promptTokens: Long = 0L,
+    val candidateTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val groundingSources: List<String> = emptyList()
 )

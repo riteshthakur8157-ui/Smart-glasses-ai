@@ -2,35 +2,49 @@
     <string name="app_name">Eva HUD</string>
     <string name="media_listener_label">Eva HUD Media Title</string>
 
-    <!-- First-run API key setup -->
+    <!-- Smart Glasses AI Model Setup Screen -->
+    <string name="model_setup_title">Smart Glasses AI Setup</string>
+    <string name="model_setup_subtitle">Local-first architecture: real-time vision, OCR, and voice run on-device. Gemini cloud is used only on demand.</string>
+    <string name="model_setup_download_all">Download Required Models</string>
+    <string name="model_setup_continue">Enter HUD</string>
+
+    <!-- First-run / Optional API key labels -->
     <string name="setup_title">Eva Smart Glasses</string>
-    <string name="setup_subtitle">Apna Gemini API key paste karein — key sirf aapke phone mein surakshit rahegi.\nPaste your Gemini API key — stored encrypted on this device only.</string>
-    <string name="setup_api_key_label">Gemini API Key</string>
+    <string name="setup_subtitle">Optional: paste your Gemini API key for internet search, complex Q&amp;A, and foreign translation. Everyday vision &amp; OCR run offline.</string>
+    <string name="setup_api_key_label">Gemini API Key (Optional)</string>
     <string name="setup_api_key_hint">AIza...</string>
     <string name="setup_continue">Start Eva</string>
 
     <!-- One-time friendly permission rationale -->
     <string name="perm_title">Eva ko Camera &amp; Mic chahiye</string>
-    <string name="perm_body">Eva sees through your Camera, listens for \"Eva\" via Microphone, and optionally checks local weather via Location. All optional permissions can be skipped anytime.</string>
+    <string name="perm_body">Eva sees through your Camera using on-device AI, listens for \"Eva\" or \"Alice\" via Microphone, and optionally checks local weather via Location. All optional permissions can be skipped anytime.</string>
     <string name="perm_grant_button">Allow Permissions</string>
     <string name="perm_open_settings">Open App Settings</string>
     <string name="perm_notif_access_button">Notification Access (Music Title, Optional)</string>
 
     <!-- Settings Sheet (swipe up) -->
     <string name="settings_title">Eva Glasses Settings</string>
-    <string name="settings_api_key_section">Gemini API Key</string>
+    <string name="settings_api_key_section">Gemini Cloud API Key (Optional)</string>
     <string name="settings_save_key">Save Key</string>
     <string name="settings_clear_key">Clear</string>
     <string name="settings_language_section">Language</string>
-    <string name="settings_scan_speed_section">Auto-Scan Speed</string>
-    <string name="settings_voice_toggle">Eva Voice</string>
-    <string name="settings_wake_word_toggle">Always-On \"Eva\" Wake Word</string>
+    <string name="settings_scan_speed_section">Local Scan Cadence</string>
+    <string name="settings_voice_toggle">Eva Offline Voice (TTS)</string>
+    <string name="settings_wake_word_toggle">Always-On \"Eva / Alice\" Wake Word</string>
     <string name="settings_boxes_toggle">Object Boxes Overlay</string>
-    <string name="settings_live_audio_toggle">Gemini Live Audio-to-Audio</string>
+    <string name="settings_live_audio_toggle">Optional Gemini Live Audio</string>
+    <string name="settings_local_only_toggle">Strict Local-Only Mode (0 Cloud Calls)</string>
+    <string name="settings_open_model_setup">Smart Glasses AI Setup &amp; Models</string>
+    <string name="settings_tts_voice_section">Local Offline Voice &amp; Speed</string>
     <string name="settings_close">Done</string>
+
+    <!-- Sensitive Action Confirmation -->
+    <string name="confirm_action_button">Confirm</string>
+    <string name="cancel_action_button">Cancel</string>
 
     <!-- Accessibility Content Descriptions -->
     <string name="cd_listening_indicator">Eva is listening to your voice</string>
     <string name="cd_status_indicator">Eva status dot. Long press for hidden debug line</string>
     <string name="cd_safety_alert">Safety alert</string>
+    <string name="cd_voice_waveform">Live voice activity waveform</string>
 </resources>

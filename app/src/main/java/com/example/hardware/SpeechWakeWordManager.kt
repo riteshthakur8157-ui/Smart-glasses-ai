@@ -46,6 +46,8 @@ class SpeechWakeWordManager(
     private var currentLanguage = EvaLanguage.HINGLISH
     private var continuousLocaleTag: String? = null
     private var triedLocaleFallback = false
+    private var triedOnlineSttFallback = false
+    private var preferOfflineStt = true
     private var consecutiveStandbyErrors = 0
     private var wakeTriggeredInCurrentUtterance = false
     private var beepStreamsMutedByUs = false
@@ -58,6 +60,9 @@ class SpeechWakeWordManager(
 
     private val _wakeWordState = MutableStateFlow("STANDBY")
     val wakeWordState: StateFlow<String> = _wakeWordState.asStateFlow()
+
+    private val _micRmsNormalized = MutableStateFlow(0f)
+    val micRmsNormalized: StateFlow<Float> = _micRmsNormalized.asStateFlow()
 
     private val restartStandbyRunnable = Runnable {
         if (!isDestroyed && isAppForeground && !isActiveCommandCapture && !isExternalAudioCaptureActive && !isEvaSpeaking) {
@@ -105,6 +110,7 @@ class SpeechWakeWordManager(
         if (isDestroyed) return
         currentLanguage = language
         triedLocaleFallback = false
+        triedOnlineSttFallback = false
         mainHandler.post {
             if (isDestroyed || isExternalAudioCaptureActive) return@post
             mainHandler.removeCallbacks(restartStandbyRunnable)
@@ -326,6 +332,10 @@ class SpeechWakeWordManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            // Local-first: prefer on-device offline speech recognition; never sends mic audio to Gemini.
+            if (preferOfflineStt && !triedOnlineSttFallback) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (activeCommand) 1_600L else 1_200L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (activeCommand) 1_100L else 900L)
         }
@@ -378,10 +388,16 @@ class SpeechWakeWordManager(
             }
         }
 
-        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onRmsChanged(rmsdB: Float) {
+            // Normalize Android SpeechRecognizer rmsdB (typically -2..12 dB) into [0f, 1f]
+            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            _micRmsNormalized.value = normalized
+        }
+
         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
         override fun onEndOfSpeech() {
+            _micRmsNormalized.value = 0f
             if (isActiveCommandCapture) {
                 _isListening.value = false
             }
@@ -474,6 +490,20 @@ class SpeechWakeWordManager(
             wakeTriggeredInCurrentUtterance = false
             _isListening.value = false
             _partialTranscript.value = ""
+            _micRmsNormalized.value = 0f
+
+            // If device lacks offline speech pack for active capture, retry once with standard Android STT
+            if (wasActive && preferOfflineStt && !triedOnlineSttFallback &&
+                (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error == SpeechRecognizer.ERROR_NETWORK)
+            ) {
+                triedOnlineSttFallback = true
+                EvaLogger.info("SPEECH", "offline_pack_missing_retry_standard_stt", "error" to error)
+                mainHandler.postDelayed(activeWindowWatchdogRunnable, ACTIVE_COMMAND_WINDOW_MS)
+                startRecognizerInternal(localeTag = currentLanguage.speechLocaleTag, activeCommand = true, silentStandby = true)
+                return
+            }
 
             if (wasActive && !triedLocaleFallback && currentLanguage.speechLocaleTag == "hi-IN" &&
                 (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
@@ -528,13 +558,13 @@ class SpeechWakeWordManager(
         const val ACTIVE_COMMAND_WINDOW_MS = 6_000L
 
         private val WAKE_WORD_REGEX = Regex(
-            pattern = "(?iu)(?:^|[\\s,?!।])(?:hey|hi|ok|okay|hello|हे|हाय|ओके)?\\s*(?:eva|eeva|iva|eava|ईवा|एवा|इवा)(?=$|[\\s,?!।])[,\\s]*",
+            pattern = "(?iu)(?:^|[\\s,?!।])(?:hey|hi|ok|okay|hello|हे|हाय|ओके)?\\s*(?:eva|eeva|iva|eava|alice|alis|alise|ईवा|एवा|इवा|एलिस|ऐलिस)(?=$|[\\s,?!।])[,\\s]*",
             options = setOf(RegexOption.IGNORE_CASE)
         )
 
         /**
-         * Returns the trailing command if a wake word ("eva", "ईवा", "hey eva", "ok eva") was spoken
-         * (or empty string if only the wake word was heard), or null if no wake word appeared.
+         * Returns the trailing command if a wake word ("eva", "alice", "ईवा", "एलिस", "hey eva", "hey alice")
+         * was spoken (or empty string if only the wake word was heard), or null if no wake word appeared.
          */
         fun extractWakeWordCommand(candidates: List<String>): String? {
             for (candidate in candidates) {
@@ -544,10 +574,39 @@ class SpeechWakeWordManager(
             return null
         }
 
+        data class OfflineSttCapability(
+            val recognizerAvailable: Boolean,
+            val onDeviceAvailable: Boolean,
+            val detail: String
+        )
+
+        fun inspectOfflineSttCapability(context: Context): OfflineSttCapability {
+            val standardAvailable = runCatching {
+                SpeechRecognizer.isRecognitionAvailable(context.applicationContext)
+            }.getOrDefault(false)
+            val onDeviceAvailable = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                runCatching {
+                    SpeechRecognizer.isOnDeviceRecognitionAvailable(context.applicationContext)
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            val detail = when {
+                onDeviceAvailable -> "On-device offline STT supported (EXTRA_PREFER_OFFLINE enabled)"
+                standardAvailable -> "Android SpeechRecognizer available (EXTRA_PREFER_OFFLINE requested; install Hindi/English offline packs in Android Settings for full offline STT)"
+                else -> "Android SpeechRecognizer service unavailable on this device"
+            }
+            return OfflineSttCapability(
+                recognizerAvailable = standardAvailable,
+                onDeviceAvailable = onDeviceAvailable,
+                detail = detail
+            )
+        }
+
         private fun mapErrorCode(code: Int): String = when (code) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission needed."
             SpeechRecognizer.ERROR_NETWORK,
-            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error while listening."
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Offline speech pack missing or network unavailable."
             SpeechRecognizer.ERROR_AUDIO -> "Audio recording issue."
             else -> "Couldn't hear that clearly."
         }

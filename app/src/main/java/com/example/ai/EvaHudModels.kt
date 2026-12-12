@@ -55,6 +55,14 @@ data class NormalizedBoundingBox(
     }
 }
 
+enum class InferenceSource(val badge: String) {
+    LOCAL_MLKIT("LOCAL"),
+    LOCAL_OCR("LOCAL OCR"),
+    LOCAL_VISION("LOCAL AI"),
+    CLOUD_GEMINI("GEMINI"),
+    CLOUD_SEARCH("WEB + GEMINI")
+}
+
 data class DetectedObject(
     val id: String,
     val label: String,
@@ -62,7 +70,10 @@ data class DetectedObject(
     val description: String? = null,
     val visibleText: String? = null,
     val translation: String? = null,
-    val usefulInfo: String? = null
+    val usefulInfo: String? = null,
+    val trackingId: Int? = null,
+    val confidence: Float? = null,
+    val source: InferenceSource = InferenceSource.LOCAL_MLKIT
 )
 
 data class EvaAiResponse(
@@ -77,7 +88,26 @@ data class EvaAiResponse(
     val intent: String? = null,
     val args: Map<String, String> = emptyMap(),
     val sourceText: String? = null,
-    val translatedText: String? = null
+    val translatedText: String? = null,
+    val inferenceSource: InferenceSource = InferenceSource.CLOUD_GEMINI,
+    val groundingSources: List<String> = emptyList()
+)
+
+data class GeminiUsageStats(
+    val requestCount: Int = 0,
+    val promptTokens: Long = 0L,
+    val candidateTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val cacheHits: Int = 0,
+    val localHandledCount: Int = 0
+)
+
+data class PendingSensitiveAction(
+    val id: String,
+    val kind: String, // "call", "sms", "share"
+    val target: String,
+    val body: String = "",
+    val promptLabel: String
 )
 
 data class EvaVisionCallOutcome(
@@ -85,20 +115,27 @@ data class EvaVisionCallOutcome(
     val modelUsed: String,
     val latencyMs: Long,
     val rawText: String,
-    val firstTokenLatencyMs: Long = 0L
+    val firstTokenLatencyMs: Long = 0L,
+    val promptTokens: Long = 0L,
+    val candidateTokens: Long = 0L,
+    val totalTokens: Long = 0L
 )
 
 data class EvaDebugMetrics(
-    val lastStatus: String = "READY",
-    val modelUsed: String = EvaModels.PRIMARY_VISION_MODEL,
+    val lastStatus: String = "LOCAL READY",
+    val modelUsed: String = "ML Kit Local",
     val latencyMs: Long = 0L,
     val firstTokenLatencyMs: Long = 0L,
+    val localDetectMs: Long = 0L,
+    val localOcrMs: Long = 0L,
     val objectCount: Int = 0,
-    val hardwareSource: String = "Phone Cam (Dev)",
+    val hardwareSource: String = "Phone Cam (Local)",
     val isStreaming: Boolean = false,
     val wakeWordState: String = "STANDBY",
     val lastTranscript: String = "",
-    val lastIntent: String = "none"
+    val lastIntent: String = "none",
+    val inferenceSource: InferenceSource = InferenceSource.LOCAL_MLKIT,
+    val framesDroppedBusy: Long = 0L
 )
 
 data class ListedGeminiModel(
@@ -109,6 +146,7 @@ data class ListedGeminiModel(
 enum class EvaScanStatus {
     NEEDS_KEY,
     NEEDS_PERMISSION,
+    LOCAL_ACTIVE,
     SCANNING,
     LISTENING,
     THINKING,

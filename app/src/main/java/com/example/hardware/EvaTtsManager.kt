@@ -4,18 +4,19 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import com.example.ai.EvaLanguage
 import com.example.ai.EvaResponseParser
 import com.example.diagnostics.EvaLogger
+import com.example.vision.ModelSelfTestResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,27 +32,50 @@ import kotlin.coroutines.resume
 import kotlin.math.PI
 import kotlin.math.sin
 
+data class LocalVoiceInfo(
+    val name: String,
+    val displayLabel: String,
+    val localeTag: String,
+    val isOffline: Boolean,
+    val quality: Int
+)
+
+data class LocalTtsHealth(
+    val isInitialized: Boolean = false,
+    val offlineVoiceCount: Int = 0,
+    val hasOfflineHindi: Boolean = false,
+    val hasOfflineEnglish: Boolean = false,
+    val activeVoiceName: String = "System Default",
+    val statusDetail: String = "Initializing offline TTS..."
+)
+
 /**
- * Natural speech & low-latency audio output manager for Eva Smart Glasses.
+ * Local-First Natural Speech & Low-Latency Audio Output Manager for Eva Smart Glasses.
  *
- * Primary path:
- * - Synthesizes warm female speech via Gemini TTS (`gemini-2.5-flash-preview-tts` / latest resolved TTS,
- *   24 kHz 16-bit mono PCM) with sentence-by-sentence prefetching for a fast first word.
- * - Direct streaming 24 kHz PCM playback for Gemini Live Audio-to-Audio sessions with instant barge-in flush.
- * - Synthesized soft wake chime, command ack chime, and safety alert chime (zero external audio asset files).
- *
- * Offline / error fallback:
- * - Android TextToSpeech using the best on-device (non-network-required) hi-IN / en-IN voice.
+ * LOCAL-FIRST POLICY:
+ * - ALL ordinary spoken responses use Android on-device offline [TextToSpeech] FIRST (0 Gemini TTS API calls!).
+ * - Automatically detects installed offline Hindi (`hi-IN`) and English (`en-IN`/`en-US`) voices,
+ *   never promising a natural Hindi voice unless one is genuinely installed offline.
+ * - Supports user voice selection, speech speed (0.65x..1.6x), and pitch (0.7x..1.4x).
+ * - Synthesizes crisp local wake chime, ack blip, and safety alert tone directly in PCM.
+ * - Preserves low-latency 24 kHz PCM AudioTrack streaming for optional Gemini Live Audio sessions.
  */
 class EvaTtsManager(
     context: Context,
-    private val synthesizeGeminiPcm: suspend (String) -> Result<ByteArray>
+    @Suppress("unused")
+    private val synthesizeGeminiPcm: (suspend (String) -> Result<ByteArray>)? = null
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    private val _availableOfflineVoices = MutableStateFlow<List<LocalVoiceInfo>>(emptyList())
+    val availableOfflineVoices: StateFlow<List<LocalVoiceInfo>> = _availableOfflineVoices.asStateFlow()
+
+    private val _offlineVoiceHealth = MutableStateFlow(LocalTtsHealth())
+    val offlineVoiceHealth: StateFlow<LocalTtsHealth> = _offlineVoiceHealth.asStateFlow()
 
     private val speechGeneration = AtomicLong(0L)
 
@@ -60,24 +84,13 @@ class EvaTtsManager(
 
     @Volatile
     private var activeAudioTrack: AudioTrack? = null
-
     private val audioTrackLock = Any()
 
-    // Dedicated low-latency AudioTrack for real-time Gemini Live Audio-to-Audio playback
+    // Dedicated low-latency AudioTrack for optional real-time Gemini Live Audio playback
     private val liveTrackLock = Any()
     @Volatile
     private var liveAudioTrack: AudioTrack? = null
 
-    // Thread-safe LRU cache for synthesized 24kHz PCM phrases
-    private val pcmCacheLock = Any()
-    private val pcmCache = object : LinkedHashMap<String, ByteArray>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
-            return size > MAX_CACHED_PHRASES || totalCachedBytes > MAX_CACHE_BYTES
-        }
-    }
-    private var totalCachedBytes: Long = 0L
-
-    // Offline Android TTS fallback
     @Volatile
     private var androidTts: TextToSpeech? = null
 
@@ -87,12 +100,97 @@ class EvaTtsManager(
     @Volatile
     private var isShutDown: Boolean = false
 
+    @Volatile
+    private var preferredVoiceName: String? = null
+
+    @Volatile
+    private var speechRate: Float = 0.97f
+
+    @Volatile
+    private var speechPitch: Float = 1.0f
+
     init {
-        initOfflineFallbackTts()
+        initOfflineTts()
+    }
+
+    fun updateVoiceSettings(voiceName: String?, rate: Float, pitch: Float) {
+        preferredVoiceName = voiceName?.takeIf { it.isNotBlank() }
+        speechRate = rate.coerceIn(0.65f, 1.6f)
+        speechPitch = pitch.coerceIn(0.7f, 1.4f)
+        if (androidTtsReady) {
+            configureOfflineVoice(EvaLanguage.HINGLISH)
+            refreshOfflineVoices()
+        }
+    }
+
+    fun refreshOfflineVoices() {
+        val tts = androidTts
+        if (!androidTtsReady || tts == null) return
+        runCatching {
+            val allVoices = tts.voices.orEmpty()
+            val offline = allVoices
+                .filter { !it.isNetworkConnectionRequired }
+                .filter { v ->
+                    val lang = v.locale.language.lowercase(Locale.ROOT)
+                    lang == "hi" || lang == "en"
+                }
+                .sortedWith(
+                    compareByDescending<Voice> { it.locale.language.equals("hi", true) }
+                        .thenByDescending { it.locale.country.equals("IN", true) }
+                        .thenByDescending { it.quality }
+                        .thenBy { it.name }
+                )
+
+            val infos = offline.take(16).map { v ->
+                val region = v.locale.toLanguageTag()
+                val shortId = v.name.substringAfterLast('#').substringAfterLast('-').take(12)
+                LocalVoiceInfo(
+                    name = v.name,
+                    displayLabel = "${v.locale.displayLanguage} ($region) · $shortId",
+                    localeTag = region,
+                    isOffline = !v.isNetworkConnectionRequired,
+                    quality = v.quality
+                )
+            }
+
+            val hasHi = offline.any { it.locale.language.equals("hi", ignoreCase = true) }
+            val hasEn = offline.any { it.locale.language.equals("en", ignoreCase = true) }
+            val currentName = tts.voice?.name ?: preferredVoiceName ?: "Default"
+
+            val status = when {
+                hasHi && hasEn -> "Offline Hindi & English TTS ready (${offline.size} local voices)"
+                hasEn -> "Offline English TTS ready; install Hindi voice data in Android TTS Settings for local Hindi"
+                hasHi -> "Offline Hindi TTS ready (${offline.size} local voices)"
+                else -> "Android TTS initialized; no offline hi/en voices detected — install local voice data in Android Settings"
+            }
+
+            _availableOfflineVoices.value = infos
+            _offlineVoiceHealth.value = LocalTtsHealth(
+                isInitialized = true,
+                offlineVoiceCount = offline.size,
+                hasOfflineHindi = hasHi,
+                hasOfflineEnglish = hasEn,
+                activeVoiceName = currentName,
+                statusDetail = status
+            )
+        }
+    }
+
+    fun runSelfTest(): ModelSelfTestResult {
+        val started = SystemClock.elapsedRealtime()
+        refreshOfflineVoices()
+        val health = _offlineVoiceHealth.value
+        val latency = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1L)
+        return ModelSelfTestResult(
+            passed = health.isInitialized,
+            latencyMs = latency,
+            detail = health.statusDetail
+        )
     }
 
     /**
-     * Speaks ONLY clean natural speech. Interrupts any currently playing utterance immediately.
+     * Speaks ONLY clean natural speech using LOCAL Android offline TextToSpeech FIRST (zero Gemini API calls).
+     * Interrupts any currently playing utterance immediately.
      */
     fun speak(
         text: String,
@@ -121,37 +219,14 @@ class EvaTtsManager(
                     playPcmBlocking(generateSafetyAlertChimePcm(), generation)
                 }
 
-                // Prefetch sentence 0 immediately, then prefetch sentence i+1 while playing sentence i
-                var nextFetch = async { fetchOrCachePcm(sentences[0]) }
-
-                for (index in sentences.indices) {
+                for (sentence in sentences) {
                     if (!isActive || !isGenerationActive(generation)) break
-
-                    val currentSentence = sentences[index]
-                    val currentResult = nextFetch.await()
-
-                    // Start prefetching next sentence before blocking on AudioTrack playback
-                    if (index + 1 < sentences.size && isActive && isGenerationActive(generation)) {
-                        val upcoming = sentences[index + 1]
-                        nextFetch = async { fetchOrCachePcm(upcoming) }
-                    }
-
-                    if (!isActive || !isGenerationActive(generation)) break
-
-                    val pcmBytes = currentResult.getOrNull()
-                    if (pcmBytes != null && pcmBytes.isNotEmpty()) {
-                        val played = playPcmBlocking(pcmBytes, generation)
-                        if (!played && isGenerationActive(generation)) {
-                            speakWithAndroidFallback(currentSentence, language, generation)
-                        }
-                    } else {
-                        speakWithAndroidFallback(currentSentence, language, generation)
-                    }
+                    speakWithLocalAndroidTts(sentence, language, generation)
                 }
             } catch (_: CancellationException) {
                 // Expected when interrupted by user speech or newer response
             } catch (err: Throwable) {
-                EvaLogger.warn("TTS", "speak_pipeline_failed", throwable = err)
+                EvaLogger.warn("TTS", "local_speak_pipeline_failed", throwable = err)
             } finally {
                 if (isGenerationActive(generation)) {
                     _isSpeaking.value = false
@@ -161,9 +236,6 @@ class EvaTtsManager(
         }
     }
 
-    /**
-     * Plays a soft warm ascending wake chime when "Eva" wake word triggers.
-     */
     fun playWakeChime() {
         if (isShutDown) return
         val gen = speechGeneration.get()
@@ -172,9 +244,6 @@ class EvaTtsManager(
         }
     }
 
-    /**
-     * Plays a subtle short confirmation blip when a voice command is received.
-     */
     fun playCommandAckChime() {
         if (isShutDown) return
         val gen = speechGeneration.get()
@@ -183,9 +252,6 @@ class EvaTtsManager(
         }
     }
 
-    /**
-     * Plays a crisp, distinctive two-tone safety alert chime without needing audio assets.
-     */
     fun playSafetyAlertTone() {
         if (isShutDown) return
         val gen = speechGeneration.get()
@@ -194,9 +260,6 @@ class EvaTtsManager(
         }
     }
 
-    /**
-     * Direct low-latency 24kHz PCM chunk writer for real-time Gemini Live Audio-to-Audio playback.
-     */
     fun enqueueLivePcmChunk(pcm24kMono: ByteArray) {
         if (isShutDown || pcm24kMono.isEmpty()) return
         synchronized(liveTrackLock) {
@@ -211,9 +274,6 @@ class EvaTtsManager(
         }
     }
 
-    /**
-     * Immediately flushes buffered Gemini Live audio when the wearer barges in.
-     */
     fun flushLiveAudioStream() {
         synchronized(liveTrackLock) {
             liveAudioTrack?.let { track ->
@@ -245,9 +305,6 @@ class EvaTtsManager(
         _isSpeaking.value = false
     }
 
-    /**
-     * Immediately halts all Gemini AudioTrack playback, Live audio playback, and offline Android TTS.
-     */
     fun stop() {
         stopInternal()
         flushLiveAudioStream()
@@ -266,10 +323,6 @@ class EvaTtsManager(
         }
         androidTts = null
         androidTtsReady = false
-        synchronized(pcmCacheLock) {
-            pcmCache.clear()
-            totalCachedBytes = 0L
-        }
     }
 
     private fun ensureLiveAudioTrackLocked(): AudioTrack? {
@@ -337,31 +390,6 @@ class EvaTtsManager(
     private fun isGenerationActive(generation: Long): Boolean =
         !isShutDown && speechGeneration.get() == generation
 
-    private suspend fun fetchOrCachePcm(sentence: String): Result<ByteArray> {
-        val key = normalizeCacheKey(sentence)
-        synchronized(pcmCacheLock) {
-            pcmCache[key]?.let { cached ->
-                return Result.success(cached)
-            }
-        }
-        val fetched = synthesizeGeminiPcm(sentence)
-        fetched.getOrNull()?.let { bytes ->
-            if (bytes.isNotEmpty() && bytes.size <= MAX_SINGLE_ENTRY_BYTES) {
-                synchronized(pcmCacheLock) {
-                    val prev = pcmCache.put(key, bytes)
-                    if (prev != null) totalCachedBytes -= prev.size
-                    totalCachedBytes += bytes.size
-                    while (totalCachedBytes > MAX_CACHE_BYTES && pcmCache.size > 1) {
-                        val firstKey = pcmCache.entries.firstOrNull()?.key ?: break
-                        val removed = pcmCache.remove(firstKey)
-                        if (removed != null) totalCachedBytes -= removed.size
-                    }
-                }
-            }
-        }
-        return fetched
-    }
-
     private suspend fun playPcmBlocking(pcmBytes: ByteArray, generation: Long): Boolean =
         withContext(Dispatchers.IO) {
             if (!isGenerationActive(generation) || pcmBytes.isEmpty()) return@withContext false
@@ -394,8 +422,6 @@ class EvaTtsManager(
                     .setBufferSizeInBytes(maxOf(minBuf * 2, WRITE_CHUNK_BYTES))
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
-            }.onFailure { err ->
-                EvaLogger.warn("TTS", "audiotrack_build_failed", throwable = err)
             }.getOrNull() ?: return@withContext false
 
             if (track.state != AudioTrack.STATE_INITIALIZED) {
@@ -420,61 +446,63 @@ class EvaTtsManager(
                     if (written <= 0) break
                     offset += written
                 }
-                if (isGenerationActive(generation)) {
-                    val tailMs = ((minBuf.toFloat() / (GEMINI_PCM_SAMPLE_RATE * 2f)) * 1000f)
-                        .toLong()
-                        .coerceIn(40L, 180L)
-                    kotlinx.coroutines.delay(tailMs)
-                }
                 true
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (err: Throwable) {
-                EvaLogger.warn("TTS", "audiotrack_play_failed", throwable = err)
+            } catch (_: Throwable) {
                 false
             } finally {
                 synchronized(audioTrackLock) {
-                    if (activeAudioTrack === track) {
-                        activeAudioTrack = null
-                    }
+                    if (activeAudioTrack === track) activeAudioTrack = null
                 }
                 runCatching {
-                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        track.stop()
-                    }
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
                     track.release()
                 }
             }
         }
 
-    private fun initOfflineFallbackTts() {
+    private fun initOfflineTts() {
         runCatching {
             androidTts = TextToSpeech(appContext) { status ->
                 if (status == TextToSpeech.SUCCESS && !isShutDown) {
                     androidTtsReady = true
                     configureOfflineVoice(EvaLanguage.HINGLISH)
+                    refreshOfflineVoices()
                 } else {
                     androidTtsReady = false
+                    _offlineVoiceHealth.value = LocalTtsHealth(
+                        isInitialized = false,
+                        statusDetail = "Android TTS engine unavailable (status=$status)"
+                    )
                 }
             }
         }.onFailure { err ->
             EvaLogger.warn("TTS", "android_tts_init_failed", throwable = err)
             androidTtsReady = false
+            _offlineVoiceHealth.value = LocalTtsHealth(
+                isInitialized = false,
+                statusDetail = "TTS init error: ${err.message ?: err::class.java.simpleName}"
+            )
         }
     }
 
     private fun configureOfflineVoice(language: EvaLanguage) {
         val tts = androidTts ?: return
-        val preferHindi = language != EvaLanguage.ENGLISH || detectPreferredHindi(language)
+        val preferHindi = language == EvaLanguage.HINDI || language == EvaLanguage.HINGLISH
         val targetLocale = if (preferHindi) Locale.forLanguageTag("hi-IN") else Locale.forLanguageTag("en-IN")
 
         runCatching {
-            tts.setSpeechRate(0.97f)
-            tts.setPitch(1.0f)
+            tts.setSpeechRate(speechRate)
+            tts.setPitch(speechPitch)
 
-            val bestVoice = selectBestOfflineVoice(tts.voices, targetLocale)
-            if (bestVoice != null) {
-                tts.voice = bestVoice
+            val allVoices = tts.voices
+            val explicit = preferredVoiceName?.let { wanted ->
+                allVoices?.firstOrNull { it.name == wanted && !it.isNetworkConnectionRequired }
+            }
+            val chosen = explicit ?: selectBestOfflineVoice(allVoices, targetLocale)
+            if (chosen != null) {
+                tts.voice = chosen
             } else {
                 val res = tts.setLanguage(targetLocale)
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -484,10 +512,7 @@ class EvaTtsManager(
         }
     }
 
-    private fun detectPreferredHindi(language: EvaLanguage): Boolean =
-        language == EvaLanguage.HINDI || language == EvaLanguage.HINGLISH
-
-    private suspend fun speakWithAndroidFallback(
+    private suspend fun speakWithLocalAndroidTts(
         sentence: String,
         language: EvaLanguage,
         generation: Long
@@ -498,20 +523,17 @@ class EvaTtsManager(
         val effectiveLanguage = if (containsDevanagari(sentence)) EvaLanguage.HINDI else language
         configureOfflineVoice(effectiveLanguage)
 
-        val utteranceId = "eva_${UUID.randomUUID()}"
+        val utteranceId = "eva_local_${UUID.randomUUID()}"
         suspendCancellableCoroutine<Unit> { cont ->
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) = Unit
-
                 override fun onDone(id: String?) {
                     if (id == utteranceId && cont.isActive) cont.resume(Unit)
                 }
-
                 @Deprecated("Deprecated in Java")
                 override fun onError(id: String?) {
                     if (id == utteranceId && cont.isActive) cont.resume(Unit)
                 }
-
                 override fun onError(id: String?, errorCode: Int) {
                     if (id == utteranceId && cont.isActive) cont.resume(Unit)
                 }
@@ -534,9 +556,6 @@ class EvaTtsManager(
     companion object {
         const val GEMINI_PCM_SAMPLE_RATE = 24_000
         private const val WRITE_CHUNK_BYTES = 4096
-        private const val MAX_CACHED_PHRASES = 32
-        private const val MAX_CACHE_BYTES = 4L * 1024L * 1024L
-        private const val MAX_SINGLE_ENTRY_BYTES = 1024 * 1024
 
         fun splitIntoSentences(text: String): List<String> {
             val cleaned = EvaResponseParser.sanitizeSpeech(text)
@@ -592,34 +611,25 @@ class EvaTtsManager(
             }
         }
 
-        /**
-         * Soft, pleasant ascending two-note wake chime (24 kHz 16-bit mono PCM).
-         */
         fun generateWakeChimePcm(): ByteArray {
             val sr = GEMINI_PCM_SAMPLE_RATE
             val n1 = (sr * 0.075).toInt()
             val gap = (sr * 0.025).toInt()
             val n2 = (sr * 0.11).toInt()
             val pcm = ByteArray((n1 + gap + n2) * 2)
-            writeSinePulse(pcm, 0, n1, sr, 587.33, 0.28) // D5
-            writeSinePulse(pcm, n1 + gap, n2, sr, 880.0, 0.30) // A5
+            writeSinePulse(pcm, 0, n1, sr, 587.33, 0.28)
+            writeSinePulse(pcm, n1 + gap, n2, sr, 880.0, 0.30)
             return pcm
         }
 
-        /**
-         * Subtle 65ms acknowledgement blip when a command starts processing.
-         */
         fun generateCommandAckChimePcm(): ByteArray {
             val sr = GEMINI_PCM_SAMPLE_RATE
             val n = (sr * 0.065).toInt()
             val pcm = ByteArray(n * 2)
-            writeSinePulse(pcm, 0, n, sr, 739.99, 0.20) // F#5
+            writeSinePulse(pcm, 0, n, sr, 739.99, 0.20)
             return pcm
         }
 
-        /**
-         * Short, clear two-pulse alert chime (24 kHz 16-bit mono PCM) for safety warnings.
-         */
         fun generateSafetyAlertChimePcm(): ByteArray {
             val sr = GEMINI_PCM_SAMPLE_RATE
             val n1 = (sr * 0.09).toInt()

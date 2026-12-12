@@ -48,6 +48,11 @@ class EvaLocalRepository(context: Context) {
         val TRANSLATE_TARGET = stringPreferencesKey("eva_translate_target")
         val MEMORY_NOTES_JSON = stringPreferencesKey("eva_memory_notes_json")
         val RATIONALE_SHOWN = booleanPreferencesKey("eva_perm_rationale_shown")
+        val SETUP_COMPLETED = booleanPreferencesKey("eva_setup_completed")
+        val LOCAL_ONLY_MODE = booleanPreferencesKey("eva_local_only_mode")
+        val TTS_VOICE_NAME = stringPreferencesKey("eva_tts_voice_name")
+        val TTS_SPEECH_RATE = stringPreferencesKey("eva_tts_speech_rate")
+        val TTS_PITCH = stringPreferencesKey("eva_tts_pitch")
     }
 
     val settingsFlow: Flow<EvaSettings> = dataStore.data
@@ -66,10 +71,15 @@ class EvaLocalRepository(context: Context) {
                 voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
                 wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
                 showBoxes = prefs[Keys.SHOW_BOXES] ?: true,
-                liveAudioEnabled = prefs[Keys.LIVE_AUDIO_ENABLED] ?: true,
+                liveAudioEnabled = prefs[Keys.LIVE_AUDIO_ENABLED] ?: false,
                 translateSource = prefs[Keys.TRANSLATE_SOURCE] ?: "Hinglish",
                 translateTarget = prefs[Keys.TRANSLATE_TARGET] ?: "English",
-                permissionRationaleShown = prefs[Keys.RATIONALE_SHOWN] ?: false
+                permissionRationaleShown = prefs[Keys.RATIONALE_SHOWN] ?: false,
+                setupCompleted = prefs[Keys.SETUP_COMPLETED] ?: false,
+                localOnlyMode = prefs[Keys.LOCAL_ONLY_MODE] ?: false,
+                ttsVoiceName = prefs[Keys.TTS_VOICE_NAME]?.takeIf { it.isNotBlank() },
+                ttsSpeechRate = prefs[Keys.TTS_SPEECH_RATE]?.toFloatOrNull()?.coerceIn(0.65f, 1.6f) ?: 0.97f,
+                ttsPitch = prefs[Keys.TTS_PITCH]?.toFloatOrNull()?.coerceIn(0.7f, 1.4f) ?: 1.0f
             )
         }
 
@@ -114,6 +124,32 @@ class EvaLocalRepository(context: Context) {
 
     suspend fun markPermissionRationaleShown() {
         updatePrefs { it[Keys.RATIONALE_SHOWN] = true }
+    }
+
+    suspend fun setSetupCompleted(completed: Boolean) {
+        updatePrefs { it[Keys.SETUP_COMPLETED] = completed }
+    }
+
+    suspend fun setLocalOnlyMode(enabled: Boolean) {
+        updatePrefs { it[Keys.LOCAL_ONLY_MODE] = enabled }
+    }
+
+    suspend fun setTtsVoiceName(voiceName: String?) {
+        updatePrefs {
+            if (voiceName.isNullOrBlank()) {
+                it.remove(Keys.TTS_VOICE_NAME)
+            } else {
+                it[Keys.TTS_VOICE_NAME] = voiceName
+            }
+        }
+    }
+
+    suspend fun setTtsSpeechRate(rate: Float) {
+        updatePrefs { it[Keys.TTS_SPEECH_RATE] = rate.coerceIn(0.65f, 1.6f).toString() }
+    }
+
+    suspend fun setTtsPitch(pitch: Float) {
+        updatePrefs { it[Keys.TTS_PITCH] = pitch.coerceIn(0.7f, 1.4f).toString() }
     }
 
     suspend fun addMemoryNote(noteText: String): List<EvaMemoryNote> {

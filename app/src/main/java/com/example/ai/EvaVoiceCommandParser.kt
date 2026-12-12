@@ -27,6 +27,12 @@ sealed class LocalVoiceCommand {
     data class RememberNote(val noteText: String) : LocalVoiceCommand()
     data object RecallNotes : LocalVoiceCommand()
     data class Navigate(val destination: String) : LocalVoiceCommand()
+    data class RequestCall(val target: String) : LocalVoiceCommand()
+    data class RequestSms(val target: String, val message: String) : LocalVoiceCommand()
+    data class RequestShare(val content: String) : LocalVoiceCommand()
+    data object ConfirmPendingAction : LocalVoiceCommand()
+    data object CancelPendingAction : LocalVoiceCommand()
+    data object OpenModelSetup : LocalVoiceCommand()
 }
 
 /**
@@ -201,6 +207,45 @@ object EvaVoiceCommandParser {
         }
         if (lower.matches(Regex("(?iu)^(?:volume down|decrease volume|quieter|awaz kam karo|आवाज कम करो|आवाज़ कम करो)$"))) {
             return LocalVoiceCommand.MediaControl(MediaControlAction.VOLUME_DOWN)
+        }
+
+        // 12. Sensitive actions (always routed through explicit confirmation!)
+        val callRegex = Regex("(?iu)^(?:please\\s+)?(?:call|dial|phone)\\s+([+\\d\\s\\-]{4,}|[\\p{L}\\s]{2,28})$")
+        callRegex.find(trimmed)?.let { m ->
+            val target = m.groupValues[1].trim()
+            if (target.isNotBlank() && !target.equals("me", true)) {
+                return LocalVoiceCommand.RequestCall(target)
+            }
+        }
+        val callHiRegex = Regex("(?iu)^([+\\d\\s\\-]{4,}|[\\p{L}\\s]{2,28})\\s+(?:ko\\s+call\\s+karo|ko\\s+phone\\s+karo|को\\s+कॉल\\s+करो)$")
+        callHiRegex.find(trimmed)?.let { m ->
+            val target = m.groupValues[1].trim()
+            if (target.isNotBlank()) return LocalVoiceCommand.RequestCall(target)
+        }
+
+        val smsRegex = Regex("(?iu)^(?:send\\s+(?:a\\s+)?(?:message|sms|text)\\s+to|message|sms)\\s+([^:,]+?)(?:\\s+(?:saying|that|:)\\s+(.+))?$")
+        smsRegex.find(trimmed)?.let { m ->
+            val target = m.groupValues[1].trim()
+            val body = m.groupValues[2].trim()
+            if (target.isNotBlank()) return LocalVoiceCommand.RequestSms(target, body)
+        }
+
+        val shareRegex = Regex("(?iu)^(?:share\\s+(?:this|text|screen|summary)|ise\\s+share\\s+karo|इसे\\s+शेयर\\s+करो)(?:\\s+(.+))?$")
+        shareRegex.find(trimmed)?.let { m ->
+            return LocalVoiceCommand.RequestShare(m.groupValues[1].trim())
+        }
+
+        // 13. Confirmation / Cancellation for pending sensitive actions
+        if (lower.matches(Regex("(?iu)^(?:yes|confirm|proceed|haan|ha|han|kar do|bhej do|हाँ|हां|कन्फर्म)$"))) {
+            return LocalVoiceCommand.ConfirmPendingAction
+        }
+        if (lower.matches(Regex("(?iu)^(?:no|don'?t|mat karo|nahi|nahin|cancel action|नहीं|मत करो)$"))) {
+            return LocalVoiceCommand.CancelPendingAction
+        }
+
+        // 14. Model setup screen
+        if (lower.matches(Regex("(?iu).*(?:model setup|download models|ai setup|local models).*"))) {
+            return LocalVoiceCommand.OpenModelSetup
         }
 
         return null

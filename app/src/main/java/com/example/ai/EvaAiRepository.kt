@@ -5,15 +5,20 @@ import com.example.data.SecureApiKeyStore
 import com.example.diagnostics.EvaLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 
 /**
- * Single AI brain for Eva Smart Glasses powered exclusively by the Gemini Developer REST + Live API.
- * - Dynamically resolves latest available models via ListModels (vision flash, TTS, and Live bidiGenerateContent).
- * - Routes voice commands through ONE Gemini JSON call returning {intent, args, speech, caption, objects, ocr_text, ...}.
- * - Supports live two-way conversation translation and full-duplex Gemini Live Audio-to-Audio with automatic fallback.
+ * On-demand Cloud AI brain for Eva Smart Glasses powered by Gemini Developer REST + Live API.
+ * - LOCAL-FIRST ARCHITECTURE: Never called during continuous auto-scan or ordinary local commands.
+ * - Dynamically resolves latest available models via ListModels.
+ * - Tracks exact Gemini request count, prompt/candidate/total tokens, cache hits, and local-handled count.
+ * - Supports optional Google Search grounding (`tools: [{google_search: {}}]`) for live internet queries.
  */
 class EvaAiRepository(
     private val apiKeyStore: SecureApiKeyStore,
@@ -21,6 +26,14 @@ class EvaAiRepository(
     val liveVoiceClient: GeminiLiveVoiceClient = GeminiLiveVoiceClient()
 ) {
     private val modelResolveMutex = Mutex()
+    private val qaCacheLock = Any()
+    private val qaResponseCache = object : LinkedHashMap<String, EvaVisionCallOutcome>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EvaVisionCallOutcome>?): Boolean =
+            size > 24
+    }
+
+    private val _usageStats = MutableStateFlow(GeminiUsageStats())
+    val usageStats: StateFlow<GeminiUsageStats> = _usageStats.asStateFlow()
 
     @Volatile
     private var cachedKeyFingerprint: Int? = null
@@ -32,6 +45,10 @@ class EvaAiRepository(
     private var listModelsAttemptedForKey: Boolean = false
 
     fun currentResolvedModels(): ResolvedModels = resolvedModels
+
+    fun recordLocalHandled() {
+        _usageStats.update { it.copy(localHandledCount = it.localHandledCount + 1) }
+    }
 
     /**
      * Resolves the latest available Flash, TTS, and Live bidiGenerateContent models from ListModels once per key.
@@ -171,27 +188,54 @@ class EvaAiRepository(
         translateSource: String,
         translateTarget: String,
         history: List<ConversationTurn>,
+        enableGoogleSearch: Boolean = false,
         onChunk: ((StreamingVisionChunk) -> Unit)? = null
     ): Result<EvaVisionCallOutcome> {
         val clean = transcript.trim()
+
+        // Cache hit for repeated text-only non-search queries to minimize Gemini calls
+        val cacheKey = if (jpegBytes == null && !enableGoogleSearch) {
+            "${language.storageKey}|${clean.lowercase()}"
+        } else {
+            null
+        }
+        if (cacheKey != null) {
+            synchronized(qaCacheLock) {
+                qaResponseCache[cacheKey]?.let { cached ->
+                    _usageStats.update { it.copy(cacheHits = it.cacheHits + 1) }
+                    return Result.success(cached.copy(latencyMs = 1L, firstTokenLatencyMs = 1L))
+                }
+            }
+        }
+
         val prompt = buildString {
             append("Wearer said: \"").append(clean).append("\". ")
             append(language.promptHint)
             append(" Current translate pair: ").append(translateSource).append(" -> ").append(translateTarget).append(". ")
+            if (enableGoogleSearch) {
+                append("Use Google Search to fetch up-to-date real-world information. Reply concisely in 1-2 natural spoken sentences. ")
+            }
             if (jpegBytes == null) {
                 append("No camera frame was attached.")
             } else {
                 append("Use the attached camera frame if the question is visual, OCR, or translation.")
             }
         }
-        return executeVisionQuery(
-            systemPrompt = EVA_VOICE_ROUTER_SYSTEM_PROMPT,
+        val res = executeVisionQuery(
+            systemPrompt = if (enableGoogleSearch) EVA_SEARCH_SYSTEM_PROMPT else EVA_VOICE_ROUTER_SYSTEM_PROMPT,
             userPrompt = prompt,
             jpegBytes = jpegBytes,
             history = history.takeLast(MAX_CONVERSATION_TURNS),
-            tag = "voice_intent",
+            tag = if (enableGoogleSearch) "web_search" else "voice_intent",
+            enableGoogleSearch = enableGoogleSearch,
             onChunk = onChunk
         )
+        if (cacheKey != null && res.isSuccess) {
+            synchronized(qaCacheLock) {
+                qaResponseCache[cacheKey] = res.getOrThrow()
+            }
+        }
+        return res
     }
 
     /**
@@ -343,6 +387,7 @@ class EvaAiRepository(
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
         tag: String,
+        enableGoogleSearch: Boolean = false,
         onChunk: ((StreamingVisionChunk) -> Unit)? = null
     ): Result<EvaVisionCallOutcome> {
         val apiKey = apiKeyStore.getApiKey()?.trim().orEmpty()
@@ -371,6 +416,7 @@ class EvaAiRepository(
                 jpegBytes = jpegBytes,
                 history = history,
                 tag = tag,
+                enableGoogleSearch = enableGoogleSearch,
                 onChunk = onChunk
             )
             outcome.onSuccess { return Result.success(it) }
@@ -396,6 +442,7 @@ class EvaAiRepository(
         jpegBytes: ByteArray?,
         history: List<ConversationTurn>,
         tag: String,
+        enableGoogleSearch: Boolean = false,
         onChunk: ((StreamingVisionChunk) -> Unit)? = null
     ): Result<EvaVisionCallOutcome> {
         var attempt = 0
@@ -405,9 +452,9 @@ class EvaAiRepository(
             attempt++
             val startMs = SystemClock.elapsedRealtime()
             try {
-                val (raw, firstTokenLatency, latency) = withTimeout(VISION_TIMEOUT_MS) {
+                val streamOutcome = withTimeout(VISION_TIMEOUT_MS) {
                     runCatching {
-                        val streamRes = apiClient.streamGenerateVisionJson(
+                        apiClient.streamGenerateVisionJson(
                             apiKey = apiKey,
                             modelName = modelName,
                             systemPrompt = systemPrompt,
@@ -415,44 +462,58 @@ class EvaAiRepository(
                             jpegBytes = jpegBytes,
                             history = history,
                             temperature = 0.25,
+                            enableGoogleSearch = enableGoogleSearch,
                             onChunk = onChunk
                         )
-                        Triple(streamRes.fullRawText, streamRes.firstTokenLatencyMs, streamRes.totalLatencyMs)
                     }.getOrElse { streamErr ->
                         if (EvaAiErrorClassifier.isKeyOrAuthError(streamErr) || streamErr is EvaModelUnavailableException) {
                             throw streamErr
                         }
-                        val genText = apiClient.generateVisionJson(
+                        apiClient.generateVisionDetailed(
                             apiKey = apiKey,
                             modelName = modelName,
                             systemPrompt = systemPrompt,
                             userPrompt = userPrompt,
                             jpegBytes = jpegBytes,
                             history = history,
-                            temperature = 0.25
+                            temperature = 0.25,
+                            enableGoogleSearch = enableGoogleSearch
                         )
-                        val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
-                        Triple(genText, elapsed, elapsed)
                     }
                 }
-                val parsed = EvaResponseParser.parseResponse(raw)
+                val parsedBase = EvaResponseParser.parseResponse(streamOutcome.fullRawText)
+                val parsed = parsedBase.copy(
+                    inferenceSource = if (enableGoogleSearch) InferenceSource.CLOUD_SEARCH else InferenceSource.CLOUD_GEMINI,
+                    groundingSources = streamOutcome.groundingSources
+                )
+                _usageStats.update { prev ->
+                    prev.copy(
+                        requestCount = prev.requestCount + 1,
+                        promptTokens = prev.promptTokens + streamOutcome.promptTokens,
+                        candidateTokens = prev.candidateTokens + streamOutcome.candidateTokens,
+                        totalTokens = prev.totalTokens + streamOutcome.totalTokens
+                    )
+                }
                 EvaLogger.info(
                     "AI",
                     "vision_ok",
                     "tag" to tag,
                     "model" to modelName,
-                    "latencyMs" to latency,
-                    "firstTokenMs" to firstTokenLatency,
-                    "intent" to (parsed.intent ?: tag),
-                    "objects" to parsed.objects.size
+                    "latencyMs" to streamOutcome.totalLatencyMs,
+                    "firstTokenMs" to streamOutcome.firstTokenLatencyMs,
+                    "tokens" to streamOutcome.totalTokens,
+                    "search" to enableGoogleSearch
                 )
                 return Result.success(
                     EvaVisionCallOutcome(
                         response = parsed,
                         modelUsed = modelName,
-                        latencyMs = latency,
-                        rawText = raw,
-                        firstTokenLatencyMs = firstTokenLatency
+                        latencyMs = streamOutcome.totalLatencyMs,
+                        rawText = streamOutcome.fullRawText,
+                        firstTokenLatencyMs = streamOutcome.firstTokenLatencyMs,
+                        promptTokens = streamOutcome.promptTokens,
+                        candidateTokens = streamOutcome.candidateTokens,
+                        totalTokens = streamOutcome.totalTokens
                     )
                 )
             } catch (cancel: CancellationException) {
@@ -517,6 +578,12 @@ Only describe what you actually see; warn immediately if you spot a safety hazar
 You are Eva's real-time two-way AR glasses interpreter.
 Translate naturally and accurately into everyday spoken language.
 Return ONLY valid JSON with fields: intent, source_text, translated_text, speech, caption. No markdown.
+""".trimIndent()
+
+        val EVA_SEARCH_SYSTEM_PROMPT: String = """
+You are Eva, the calm, friendly female AR smart-glasses assistant. In Hindi always speak as a woman ("मैं बताती हूँ", "मुझे दिख रहा है").
+Use live Google Search results to give a concise, accurate, up-to-date spoken answer (max 2 short natural sentences).
+Never read URLs, JSON, symbols, or markdown aloud. Reply in the wearer's language (Hindi, English, or Hinglish).
 """.trimIndent()
 
         val EVA_VOICE_ROUTER_SYSTEM_PROMPT: String = """

@@ -3,6 +3,7 @@ package com.example.viewmodel
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
@@ -10,6 +11,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiRouteDestination
 import com.example.ai.ConversationTurn
 import com.example.ai.DetectedObject
 import com.example.ai.EvaAiErrorClassifier
@@ -21,10 +23,14 @@ import com.example.ai.EvaScanStatus
 import com.example.ai.EvaSettings
 import com.example.ai.EvaVisionCallOutcome
 import com.example.ai.EvaVoiceCommandParser
+import com.example.ai.GeminiUsageStats
+import com.example.ai.InferenceSource
 import com.example.ai.LiveAudioSessionCallbacks
+import com.example.ai.LocalFirstAiRouter
 import com.example.ai.LocalStatusType
 import com.example.ai.LocalVoiceCommand
 import com.example.ai.MediaControlAction
+import com.example.ai.PendingSensitiveAction
 import com.example.ai.ScanSpeed
 import com.example.data.EvaLocalRepository
 import com.example.data.EvaMemoryNote
@@ -32,6 +38,8 @@ import com.example.data.SecureApiKeyStore
 import com.example.diagnostics.EvaLogger
 import com.example.hardware.AndroidNetworkMonitor
 import com.example.hardware.CameraFrameHolder
+import com.example.hardware.DeviceCapabilityInspector
+import com.example.hardware.DeviceHardwareProfile
 import com.example.hardware.EvaMediaCaptureSaver
 import com.example.hardware.EvaMediaNotificationListener
 import com.example.hardware.EvaPermissionSnapshot
@@ -39,6 +47,8 @@ import com.example.hardware.EvaTtsManager
 import com.example.hardware.HudMediaState
 import com.example.hardware.HudScreenshotMetadata
 import com.example.hardware.HudWeatherInfo
+import com.example.hardware.LocalTtsHealth
+import com.example.hardware.LocalVoiceInfo
 import com.example.hardware.OpenMeteoWeatherProvider
 import com.example.hardware.PermissionHelper
 import com.example.hardware.SpeechWakeWordManager
@@ -48,7 +58,14 @@ import com.example.hardware.glasses.GlassesCameraBridge
 import com.example.hardware.glasses.PhoneAudioInputBridge
 import com.example.hardware.glasses.PhoneAudioOutputBridge
 import com.example.hardware.glasses.PhoneCameraBridge
+import com.example.vision.LocalObjectDetector
+import com.example.vision.LocalOcrEngine
+import com.example.vision.LocalVisionEngine
+import com.example.vision.ModelSelfTestResult
+import com.example.vision.VisionPsyDownloadState
+import com.example.vision.VisionPsyModelManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,6 +78,7 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 data class EvaHudUiState(
     val hasApiKey: Boolean = false,
@@ -69,12 +87,14 @@ data class EvaHudUiState(
     val isVerifyingApiKey: Boolean = false,
     val permissions: EvaPermissionSnapshot = EvaPermissionSnapshot(),
     val settings: EvaSettings = EvaSettings(),
-    val status: EvaScanStatus = EvaScanStatus.NEEDS_KEY,
+    val status: EvaScanStatus = EvaScanStatus.LOCAL_ACTIVE,
+    val isModelSetupOpen: Boolean = false,
     val isAutoScanPaused: Boolean = false,
     val isBatterySaverPaused: Boolean = false,
     val isSettingsSheetOpen: Boolean = false,
     val isListening: Boolean = false,
     val isSpeaking: Boolean = false,
+    val micRmsNormalized: Float = 0f,
     val isLiveTranslateActive: Boolean = false,
     val isLiveAudioActive: Boolean = false,
     val isDebugLineVisible: Boolean = false,
@@ -96,24 +116,40 @@ data class EvaHudUiState(
     val frameWidth: Int = 0,
     val frameHeight: Int = 0,
     val debugMetrics: EvaDebugMetrics = EvaDebugMetrics(),
-    val notesCount: Int = 0
+    val notesCount: Int = 0,
+    val hardwareProfile: DeviceHardwareProfile,
+    val visionPsyState: VisionPsyDownloadState = VisionPsyDownloadState(),
+    val mlKitSelfTest: ModelSelfTestResult? = null,
+    val ocrSelfTest: ModelSelfTestResult? = null,
+    val isRunningSelfTests: Boolean = false,
+    val offlineTtsHealth: LocalTtsHealth = LocalTtsHealth(),
+    val availableOfflineVoices: List<LocalVoiceInfo> = emptyList(),
+    val sttCapability: SpeechWakeWordManager.Companion.OfflineSttCapability =
+        SpeechWakeWordManager.Companion.OfflineSttCapability(true, false, "Checking offline STT..."),
+    val geminiUsage: GeminiUsageStats = GeminiUsageStats(),
+    val pendingSensitiveAction: PendingSensitiveAction? = null
 ) {
+    val showSetupScreen: Boolean
+        get() = !settings.setupCompleted || isModelSetupOpen
+
     val bottomModeLabel: String
         get() = when {
             isLiveAudioActive -> "LIVE AUDIO"
             isLiveTranslateActive -> "${settings.translateSource} → ${settings.translateTarget}"
-            else -> "${settings.translateSource} → ${settings.translateTarget}"
+            settings.localOnlyMode -> "LOCAL ONLY · 0 CLOUD"
+            geminiUsage.requestCount == 0 -> "LOCAL · 0 CLOUD"
+            else -> "HYBRID · ${geminiUsage.requestCount} CLOUD"
         }
 }
 
 /**
- * AR Smart-Glasses Voice Assistant ViewModel:
- * - Always-on "Eva" wake word (default enabled) with soft chime and instant speech barge-in
- * - Hybrid local fuzzy command parser + single Gemini JSON intent router ({intent, args, speech})
- * - Full-duplex Gemini Live Audio-to-Audio assistant (dynamically resolved latest bidiGenerateContent model)
- *   with automatic seamless fallback to generateContent + Gemini TTS
- * - Live two-way conversation translation, local notes memory, MediaStore screenshot/photo saving,
- *   Open-Meteo weather (fail silent), NotificationListener media title, BatteryManager %, and 6s caption auto-fade
+ * Local-First Smart Glasses AI Assistant ViewModel:
+ * - Zero continuous camera frames sent to Gemini: real-time object detection, tracking, and OCR run 100% locally via ML Kit.
+ * - Runtime device profiling adapts frame cadence and OCR intervals automatically for battery and thermal health.
+ * - Local-First AI Router handles device controls, local OCR, and local visual understanding offline;
+ *   escalates to Gemini Cloud ONLY on demand for live web search, complex reasoning, or foreign translation.
+ * - Offline Android TTS first (0 Gemini TTS calls for ordinary replies) + EXTRA_PREFER_OFFLINE STT supporting "Eva" & "Alice".
+ * - Explicit confirmation flow before sensitive actions (calls, SMS, sharing).
  */
 class EvaHudViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -126,9 +162,15 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     private val networkMonitor = AndroidNetworkMonitor(application)
     private val weatherProvider = OpenMeteoWeatherProvider(application)
 
+    // Local-first on-device AI engines
+    private val localObjectDetector = LocalObjectDetector()
+    private val localOcrEngine = LocalOcrEngine()
+    private val localVisionEngine = LocalVisionEngine(localObjectDetector, localOcrEngine)
+    val visionPsyManager = VisionPsyModelManager(application)
+
     private val ttsManager = EvaTtsManager(
         context = application,
-        synthesizeGeminiPcm = { sentence -> aiRepository.synthesizeSpeechPcm(sentence) }
+        synthesizeGeminiPcm = null // Strictly local offline Android TTS first!
     )
     val audioOutputBridge: GlassesAudioOutputBridge = PhoneAudioOutputBridge(ttsManager)
 
@@ -141,6 +183,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     )
     val audioInputBridge: GlassesAudioInputBridge = PhoneAudioInputBridge(speechManager)
 
+    private val initialProfile = DeviceCapabilityInspector.inspect(application)
+
     private val _uiState = MutableStateFlow(
         EvaHudUiState(
             hasApiKey = apiKeyStore.hasSavedKey.value,
@@ -148,7 +192,10 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             permissions = PermissionHelper.snapshot(application),
             clockText = formatClockNow(),
             dateText = formatDateNow(),
-            batteryPercent = readBatteryPercent(application)
+            batteryPercent = readBatteryPercent(application),
+            hardwareProfile = initialProfile,
+            visionPsyState = visionPsyManager.state.value,
+            sttCapability = SpeechWakeWordManager.inspectOfflineSttCapability(application)
         )
     )
     val uiState: StateFlow<EvaHudUiState> = _uiState.asStateFlow()
@@ -161,18 +208,15 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile
     private var activeAiJob: Job? = null
 
-    private var autoScanLoopJob: Job? = null
+    @Volatile
+    private var lastLocalOcrAtMs: Long = 0L
+
+    @Volatile
+    private var latestSceneLabels: List<Pair<String, Float>> = emptyList()
+
     private var captionFadeJob: Job? = null
     private var liveFrameFeedJob: Job? = null
-    private var lastAnalyzedLuma: ByteArray? = null
-    private var lastSceneActivityAtMs: Long = SystemClock.elapsedRealtime()
-    private var lastObjectsUpdatedAtMs: Long = 0L
-    private var lastSpokenNormalized: String = ""
     private var lastSpokenRaw: String? = null
-    private var lastAnnouncedErrorKey: String? = null
-    private var consecutiveErrorCount: Int = 0
-    private var nextAllowedScanAtMs: Long = 0L
-    private var lastStationaryScanAtMs: Long = 0L
     private var cachedNotes: List<EvaMemoryNote> = emptyList()
 
     init {
@@ -182,10 +226,11 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         observeHardwareFlows()
         startHudTelemetryLoops()
         recomputeStatus()
-        startAutoScanLoop()
         if (apiKeyStore.hasSavedKey.value) {
             viewModelScope.launch { aiRepository.ensureLatestModelsResolved() }
         }
+        // Run initial bundled local model verification automatically in background
+        runLocalModelsSelfTest()
     }
 
     private fun observeSettings() {
@@ -193,6 +238,11 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             localRepository.settingsFlow.collectLatest { settings ->
                 _uiState.update { it.copy(settings = settings) }
                 speechManager.setLanguage(settings.language)
+                ttsManager.updateVoiceSettings(
+                    voiceName = settings.ttsVoiceName,
+                    rate = settings.ttsSpeechRate,
+                    pitch = settings.ttsPitch
+                )
                 syncWakeWordActiveState()
             }
         }
@@ -224,16 +274,29 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             ttsManager.isSpeaking.collectLatest { speaking ->
                 speechManager.setEvaSpeaking(speaking)
                 _uiState.update { it.copy(isSpeaking = speaking) }
-                if (!speaking) {
-                    scheduleCaptionAutoFade()
-                }
+                if (!speaking) scheduleCaptionAutoFade()
                 recomputeStatus()
+            }
+        }
+        viewModelScope.launch {
+            ttsManager.offlineVoiceHealth.collectLatest { health ->
+                _uiState.update { it.copy(offlineTtsHealth = health) }
+            }
+        }
+        viewModelScope.launch {
+            ttsManager.availableOfflineVoices.collectLatest { voices ->
+                _uiState.update { it.copy(availableOfflineVoices = voices) }
             }
         }
         viewModelScope.launch {
             speechManager.isListening.collectLatest { listening ->
                 _uiState.update { it.copy(isListening = listening) }
                 recomputeStatus()
+            }
+        }
+        viewModelScope.launch {
+            speechManager.micRmsNormalized.collectLatest { rms ->
+                _uiState.update { it.copy(micRmsNormalized = rms) }
             }
         }
         viewModelScope.launch {
@@ -249,30 +312,39 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            visionPsyManager.state.collectLatest { vpState ->
+                _uiState.update { it.copy(visionPsyState = vpState) }
+            }
+        }
+        viewModelScope.launch {
+            aiRepository.usageStats.collectLatest { stats ->
+                _uiState.update { it.copy(geminiUsage = stats) }
+            }
+        }
+        viewModelScope.launch {
             EvaMediaNotificationListener.mediaState.collectLatest { media ->
                 _uiState.update { it.copy(mediaState = media) }
             }
         }
         viewModelScope.launch {
             networkMonitor.isOnline.collectLatest { online ->
-                if (online) {
-                    consecutiveErrorCount = 0
-                    nextAllowedScanAtMs = 0L
-                }
+                _uiState.update { it.copy(isApiOnline = online) }
             }
         }
     }
 
     private fun startHudTelemetryLoops() {
-        // Clock, date, battery ticker
+        // Clock, date, battery, and runtime thermal/hardware profiler ticker
         viewModelScope.launch {
             while (isActive) {
                 val app = getApplication<Application>()
+                val freshProfile = DeviceCapabilityInspector.inspect(app)
                 _uiState.update {
                     it.copy(
                         clockText = formatClockNow(),
                         dateText = formatDateNow(),
-                        batteryPercent = readBatteryPercent(app)
+                        batteryPercent = if (freshProfile.batteryPercent >= 0) freshProfile.batteryPercent else readBatteryPercent(app),
+                        hardwareProfile = freshProfile
                     )
                 }
                 delay(15_000L)
@@ -287,6 +359,134 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Real-time 100% LOCAL CameraX frame handler.
+     * Runs on a background dispatcher: executes ML Kit STREAM_MODE Object Detection + Tracking +
+     * throttled Devanagari/Latin OCR. Makes ZERO Gemini API calls!
+     * Always recycles [uprightBitmap] in `finally`.
+     */
+    fun onLocalCameraBitmap(uprightBitmap: Bitmap, framesDropped: Long) {
+        val state = _uiState.value
+        if (!isForeground || state.isAutoScanPaused || state.showSetupScreen || state.isSettingsSheetOpen) {
+            if (!uprightBitmap.isRecycled) uprightBitmap.recycle()
+            return
+        }
+        if (localObjectDetector.isProcessing()) {
+            if (!uprightBitmap.isRecycled) uprightBitmap.recycle()
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val detectRes = localObjectDetector.detectFrame(uprightBitmap, runDetailedLabeling = false)
+                if (detectRes != null) {
+                    latestSceneLabels = detectRes.sceneLabels
+                    var ocrSnippet: String? = null
+                    var ocrLatency = _uiState.value.debugMetrics.localOcrMs
+
+                    val policy = _uiState.value.hardwareProfile.throttlePolicy
+                    val now = SystemClock.elapsedRealtime()
+                    if (!policy.shouldPauseContinuousOcr && (now - lastLocalOcrAtMs) >= policy.ocrIntervalMs) {
+                        lastLocalOcrAtMs = now
+                        val latestLuma = frameHolder.snapshotLatestFrame()?.lumaFingerprint
+                        val ocrRes = localOcrEngine.recognizeFromBitmap(
+                            bitmap = uprightBitmap,
+                            lumaFingerprint = latestLuma,
+                            force = false
+                        )
+                        if (ocrRes != null && !ocrRes.skippedUnchanged) {
+                            ocrLatency = ocrRes.latencyMs
+                            ocrSnippet = ocrRes.fullText.takeIf { it.isNotBlank() }?.take(120)
+                        }
+                    }
+
+                    _uiState.update { st ->
+                        st.copy(
+                            detectedObjects = detectRes.objects,
+                            frameWidth = detectRes.frameWidth,
+                            frameHeight = detectRes.frameHeight,
+                            ocrText = ocrSnippet ?: st.ocrText,
+                            debugMetrics = st.debugMetrics.copy(
+                                lastStatus = "LOCAL OK",
+                                modelUsed = if (st.visionPsyState.isNativeMtmdAvailable && st.visionPsyState.isWeightsInstalled) {
+                                    "VisionPsy-460M + ML Kit"
+                                } else {
+                                    "ML Kit Local (Offline)"
+                                },
+                                localDetectMs = detectRes.latencyMs,
+                                localOcrMs = ocrLatency,
+                                latencyMs = detectRes.latencyMs,
+                                objectCount = detectRes.objects.size,
+                                inferenceSource = InferenceSource.LOCAL_MLKIT,
+                                framesDroppedBusy = framesDropped
+                            )
+                        )
+                    }
+                }
+            } catch (err: Throwable) {
+                EvaLogger.warn("LOCAL_VISION", "frame_pipeline_error", throwable = err)
+            } finally {
+                if (!uprightBitmap.isRecycled) {
+                    uprightBitmap.recycle()
+                }
+            }
+        }
+    }
+
+    // --- Smart Glasses AI Setup & Model Management ---
+
+    fun openModelSetup() {
+        visionPsyManager.refreshLocalStatus()
+        ttsManager.refreshOfflineVoices()
+        val profile = DeviceCapabilityInspector.inspect(getApplication())
+        _uiState.update {
+            it.copy(
+                isSettingsSheetOpen = false,
+                isModelSetupOpen = true,
+                hardwareProfile = profile
+            )
+        }
+    }
+
+    fun continueFromModelSetup() {
+        viewModelScope.launch { localRepository.setSetupCompleted(true) }
+        _uiState.update { it.copy(isModelSetupOpen = false) }
+        syncWakeWordActiveState()
+        recomputeStatus()
+    }
+
+    fun downloadRequiredModels() {
+        visionPsyManager.startOrResumeDownload()
+        runLocalModelsSelfTest()
+    }
+
+    fun pauseVisionPsyDownload() = visionPsyManager.pauseDownload()
+    fun resumeVisionPsyDownload() = visionPsyManager.startOrResumeDownload()
+    fun cancelVisionPsyDownload() = visionPsyManager.cancelDownload()
+    fun deleteVisionPsyWeights() = visionPsyManager.deleteInstalledWeights()
+
+    fun runLocalModelsSelfTest() {
+        if (_uiState.value.isRunningSelfTests) return
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update { it.copy(isRunningSelfTests = true) }
+            val mlResult = localObjectDetector.runSelfTest()
+            val ocrResult = localOcrEngine.runSelfTest()
+            ttsManager.runSelfTest()
+            val sttCap = SpeechWakeWordManager.inspectOfflineSttCapability(getApplication())
+            visionPsyManager.refreshLocalStatus()
+            _uiState.update {
+                it.copy(
+                    mlKitSelfTest = mlResult,
+                    ocrSelfTest = ocrResult,
+                    sttCapability = sttCap,
+                    isRunningSelfTests = false
+                )
+            }
+        }
+    }
+
+    // --- Lifecycle & Permissions ---
+
     private suspend fun refreshWeatherSilently() {
         val fetched = weatherProvider.fetchWeatherSilently()
         if (fetched != null) {
@@ -298,7 +498,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val allowWake = state.settings.wakeWordEnabled &&
             state.permissions.audioGranted &&
-            state.hasApiKey &&
+            !state.showSetupScreen &&
             !state.isLiveAudioActive
         speechManager.setWakeWordEnabled(enabled = allowWake, language = state.settings.language)
     }
@@ -313,7 +513,6 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             ttsManager.stop()
         } else {
             refreshPermissions()
-            lastSceneActivityAtMs = SystemClock.elapsedRealtime()
             syncWakeWordActiveState()
             recomputeStatus()
         }
@@ -335,6 +534,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { localRepository.markPermissionRationaleShown() }
     }
 
+    // --- Optional Gemini API Key Management ---
+
     fun saveApiKey(rawKey: String) {
         val cleaned = rawKey.trim()
         val saveResult = apiKeyStore.saveApiKey(cleaned)
@@ -355,11 +556,6 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 isVerifyingApiKey = true
             )
         }
-        lastAnnouncedErrorKey = null
-        consecutiveErrorCount = 0
-        nextAllowedScanAtMs = 0L
-        lastAnalyzedLuma = null
-        lastSceneActivityAtMs = SystemClock.elapsedRealtime()
 
         viewModelScope.launch {
             val verify = aiRepository.testApiKeyWithTinyRequest(cleaned)
@@ -390,7 +586,6 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
-            syncWakeWordActiveState()
             recomputeStatus()
         }
     }
@@ -399,39 +594,24 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         activeAiJob?.cancel()
         activeAiJob = null
         stopLiveAudioSession(silent = true)
-        ttsManager.stop()
-        speechManager.cancelListening()
         apiKeyStore.clearApiKey()
         conversationHistory.clear()
-        lastAnalyzedLuma = null
-        lastSpokenNormalized = ""
-        lastSpokenRaw = null
         _uiState.update {
             it.copy(
                 hasApiKey = false,
                 maskedApiKey = null,
                 apiKeyError = null,
-                detectedObjects = emptyList(),
-                caption = "",
-                liveTranslateSourceText = null,
-                liveTranslateTargetText = null,
-                isLiveTranslateActive = false,
-                safetyAlert = null,
-                isSettingsSheetOpen = false,
-                debugMetrics = EvaDebugMetrics()
+                isLiveTranslateActive = false
             )
         }
         recomputeStatus()
     }
 
+    // --- Touch & HUD Interactions ---
+
     fun onScreenTap() {
         val state = _uiState.value
-        if (!state.hasApiKey || state.isSettingsSheetOpen) return
-
-        if (state.isBatterySaverPaused) {
-            lastSceneActivityAtMs = SystemClock.elapsedRealtime()
-            _uiState.update { it.copy(isBatterySaverPaused = false) }
-        }
+        if (state.showSetupScreen || state.isSettingsSheetOpen) return
 
         if (state.isLiveAudioActive) {
             stopLiveAudioSession(silent = false)
@@ -456,50 +636,38 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onScreenLongPress() {
         val state = _uiState.value
-        if (!state.hasApiKey || state.isSettingsSheetOpen) return
+        if (state.showSetupScreen || state.isSettingsSheetOpen) return
 
         val nowPaused = !state.isAutoScanPaused
         if (nowPaused) {
             activeAiJob?.cancel()
             activeAiJob = null
             ttsManager.stop()
-            val msg = when (state.settings.language) {
-                EvaLanguage.ENGLISH -> "Auto-scan paused"
-                EvaLanguage.HINDI -> "ऑटो-स्कैन रुका हुआ है"
-                EvaLanguage.HINGLISH -> "Auto-scan paused"
-            }
-            _uiState.update { it.copy(isAutoScanPaused = true, isBatterySaverPaused = false) }
+            val msg = if (state.settings.language == EvaLanguage.ENGLISH) "Local scan paused" else "Local scan paused"
+            _uiState.update { it.copy(isAutoScanPaused = true) }
             showCaptionWithFade(msg)
         } else {
-            lastSceneActivityAtMs = SystemClock.elapsedRealtime()
-            lastAnalyzedLuma = null
-            nextAllowedScanAtMs = 0L
-            val msg = when (state.settings.language) {
-                EvaLanguage.ENGLISH -> "Auto-scan resumed"
-                EvaLanguage.HINDI -> "ऑटो-स्कैन शुरू"
-                EvaLanguage.HINGLISH -> "Auto-scan chalu"
-            }
-            _uiState.update { it.copy(isAutoScanPaused = false, isBatterySaverPaused = false) }
+            val msg = if (state.settings.language == EvaLanguage.ENGLISH) "Local scan resumed" else "Local scan chalu"
+            _uiState.update { it.copy(isAutoScanPaused = false) }
             showCaptionWithFade(msg)
         }
         recomputeStatus()
     }
 
-    /**
-     * Long-pressing the top-right status dot toggles the hidden monochrome debug line
-     * (wake word state, last transcript, last intent, model used, latency).
-     */
     fun toggleHiddenDebugLine() {
         _uiState.update { it.copy(isDebugLineVisible = !it.isDebugLineVisible) }
     }
 
     fun openSettingsSheet() {
+        ttsManager.refreshOfflineVoices()
         _uiState.update { it.copy(isSettingsSheetOpen = true) }
     }
 
     fun closeSettingsSheet() {
         _uiState.update { it.copy(isSettingsSheetOpen = false) }
     }
+
+    // --- Settings Updaters ---
 
     fun updateLanguage(language: EvaLanguage) {
         viewModelScope.launch { localRepository.setLanguage(language) }
@@ -529,6 +697,123 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun updateLocalOnlyMode(enabled: Boolean) {
+        viewModelScope.launch { localRepository.setLocalOnlyMode(enabled) }
+        if (enabled && _uiState.value.isLiveAudioActive) {
+            stopLiveAudioSession(silent = true)
+        }
+    }
+
+    fun updateTtsVoice(voiceName: String?) {
+        viewModelScope.launch { localRepository.setTtsVoiceName(voiceName) }
+    }
+
+    fun updateTtsSpeechRate(rate: Float) {
+        viewModelScope.launch { localRepository.setTtsSpeechRate(rate) }
+    }
+
+    fun updateTtsPitch(pitch: Float) {
+        viewModelScope.launch { localRepository.setTtsPitch(pitch) }
+    }
+
+    // --- Sensitive Action Confirmation ---
+
+    fun confirmPendingSensitiveAction() {
+        val pending = _uiState.value.pendingSensitiveAction ?: return
+        _uiState.update { it.copy(pendingSensitiveAction = null) }
+        val app = getApplication<Application>()
+        val lang = _uiState.value.settings.language
+
+        val (ok, msg) = when (pending.kind) {
+            "call" -> {
+                val cleanNumber = pending.target.filter { it.isDigit() || it == '+' }
+                if (cleanNumber.length >= 3) {
+                    val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$cleanNumber")).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val launched = launchVerifiedIntent(app, dialIntent)
+                    if (launched) {
+                        true to (if (lang == EvaLanguage.ENGLISH) "Opened dialer for ${pending.target}." else "${pending.target} ke liye dialer khol diya.")
+                    } else {
+                        false to "No dialer app available on this device."
+                    }
+                } else {
+                    // Name-based contact call without READ_CONTACTS: open dialer search/pad cleanly
+                    val dialIntent = Intent(Intent.ACTION_DIAL).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val launched = launchVerifiedIntent(app, dialIntent)
+                    if (launched) {
+                        true to (if (lang == EvaLanguage.ENGLISH) "Opened phone dialer. Please select ${pending.target}." else "Phone dialer khol diya, ${pending.target} select kijiye.")
+                    } else {
+                        false to "Phone app unavailable."
+                    }
+                }
+            }
+            "sms" -> {
+                val smsUri = Uri.parse("smsto:${Uri.encode(pending.target)}")
+                val smsIntent = Intent(Intent.ACTION_SENDTO, smsUri).apply {
+                    if (pending.body.isNotBlank()) putExtra("sms_body", pending.body)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val launched = launchVerifiedIntent(app, smsIntent)
+                if (launched) {
+                    true to (if (lang == EvaLanguage.ENGLISH) "Opened message composer for ${pending.target}." else "${pending.target} ke liye message app khol diya.")
+                } else {
+                    false to "No SMS app available on this device."
+                }
+            }
+            "share" -> {
+                val shareBody = pending.body.ifBlank {
+                    _uiState.value.ocrText ?: _uiState.value.explanation ?: _uiState.value.caption
+                }.ifBlank { "Shared from Eva Smart Glasses" }
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, shareBody)
+                }
+                val chooser = Intent.createChooser(sendIntent, "Share via Eva").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val launched = launchVerifiedIntent(app, chooser)
+                if (launched) {
+                    true to (if (lang == EvaLanguage.ENGLISH) "Opened share sheet." else "Share options khol diye hain.")
+                } else {
+                    false to "Could not open share menu."
+                }
+            }
+            else -> false to "Unsupported action."
+        }
+
+        EvaLogger.info("ACTION", "sensitive_action_executed", "kind" to pending.kind, "ok" to ok)
+        showCaptionWithFade(msg)
+        speakIfEnabled(msg, lang)
+    }
+
+    fun cancelPendingSensitiveAction() {
+        val hadPending = _uiState.value.pendingSensitiveAction != null
+        _uiState.update { it.copy(pendingSensitiveAction = null) }
+        if (hadPending) {
+            val lang = _uiState.value.settings.language
+            val msg = if (lang == EvaLanguage.ENGLISH) "Action canceled." else "Theek hai, cancel kar diya."
+            showCaptionWithFade(msg)
+            speakIfEnabled(msg, lang)
+        }
+    }
+
+    private fun launchVerifiedIntent(context: Context, intent: Intent): Boolean {
+        return runCatching {
+            val resolved = intent.resolveActivity(context.packageManager)
+            if (resolved != null) {
+                context.startActivity(intent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    // --- Voice Input & Central Local-First Router ---
+
     private fun onUserInterruptSpeech() {
         ttsManager.stop()
         recomputeStatus()
@@ -552,16 +837,15 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Entry point for every captured voice transcript (from wake word, tap-to-talk, or live translate).
+     * Central entry point for every voice query.
+     * Routes strictly through [LocalFirstAiRouter] so everyday commands, OCR, and visual identification
+     * execute 100% locally with ZERO Gemini API calls.
      */
-    private fun handleVoiceInput(transcript: String) {
+    fun handleVoiceInput(transcript: String) {
         val trimmed = transcript.trim()
         if (trimmed.isEmpty()) return
 
         val state = _uiState.value
-        if (!state.hasApiKey) return
-
-        // Instant acknowledgement feedback
         audioOutputBridge.playCommandAckChime()
         _uiState.update {
             it.copy(
@@ -569,49 +853,205 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        // 1. Check fast local fuzzy commands first (even inside live translate so "stop" / "live translate off" works immediately!)
-        val localCmd = EvaVoiceCommandParser.parseLocalCommand(trimmed)
-        if (localCmd != null) {
-            executeLocalVoiceCommand(localCmd, rawTranscript = trimmed)
+        // If Live Translate is active and it's not a stop/control command, translate directly
+        val route = LocalFirstAiRouter.decideRoute(
+            rawTranscript = trimmed,
+            hasCameraFrame = frameHolder.snapshotLatestFrame() != null || state.permissions.cameraGranted,
+            hasPendingSensitiveAction = state.pendingSensitiveAction != null
+        )
+
+        if (route.destination == AiRouteDestination.LOCAL_DEVICE_COMMAND && route.localCommand != null) {
+            aiRepository.recordLocalHandled()
+            executeLocalVoiceCommand(route.localCommand)
             return
         }
 
-        // 2. If Live Translate mode is active, translate utterance continuously
         if (state.isLiveTranslateActive) {
             handleLiveTranslateUtterance(trimmed)
             return
         }
 
-        // 3. Route through ONE Gemini intent-classification + vision/Q&A call
-        routeCommandThroughGemini(trimmed)
+        when (route.destination) {
+            AiRouteDestination.LOCAL_OCR -> {
+                aiRepository.recordLocalHandled()
+                runLocalOcrQuery(trimmed)
+            }
+            AiRouteDestination.LOCAL_VISION -> {
+                aiRepository.recordLocalHandled()
+                runLocalVisionQuery(trimmed)
+            }
+            AiRouteDestination.CLOUD_GEMINI_SEARCH,
+            AiRouteDestination.CLOUD_GEMINI_REASONING -> {
+                if (state.settings.localOnlyMode || !state.hasApiKey) {
+                    handleCloudUnavailableFallback(trimmed, route.enableGoogleSearch)
+                } else {
+                    routeCommandThroughGemini(trimmed, enableGoogleSearch = route.enableGoogleSearch)
+                }
+            }
+            AiRouteDestination.LOCAL_DEVICE_COMMAND -> Unit
+        }
     }
 
-    private fun executeLocalVoiceCommand(command: LocalVoiceCommand, rawTranscript: String) {
+    private fun runLocalOcrQuery(question: String) {
+        val lang = _uiState.value.settings.language
+        activeAiJob?.cancel()
+        audioOutputBridge.stop()
+        _uiState.update { it.copy(status = EvaScanStatus.THINKING, caption = "Reading text offline...") }
+
+        activeAiJob = viewModelScope.launch(Dispatchers.Default) {
+            val started = SystemClock.elapsedRealtime()
+            try {
+                val frame = cameraBridge.awaitFreshFrame(maxAgeMs = 700L, timeoutMs = 400L)
+                val response = localVisionEngine.readTextLocally(frame, lang)
+                val elapsed = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1L)
+                applyLocalResponse(response, elapsed, modelLabel = "ML Kit OCR (Offline)", intentLabel = "local_ocr", userQuestion = question)
+            } catch (_: CancellationException) {
+                // Clean cancel
+            } finally {
+                if (activeAiJob === coroutineContext[Job]) activeAiJob = null
+                recomputeStatus()
+            }
+        }
+    }
+
+    private fun runLocalVisionQuery(question: String) {
+        val state = _uiState.value
+        val lang = state.settings.language
+        activeAiJob?.cancel()
+        audioOutputBridge.stop()
+        _uiState.update { it.copy(status = EvaScanStatus.THINKING, caption = "Analyzing locally...") }
+
+        activeAiJob = viewModelScope.launch(Dispatchers.Default) {
+            val started = SystemClock.elapsedRealtime()
+            try {
+                val frame = cameraBridge.awaitFreshFrame(maxAgeMs = 700L, timeoutMs = 400L)
+                val response = localVisionEngine.answerVisualQuestionLocally(
+                    frame = frame,
+                    question = question,
+                    language = lang,
+                    trackedObjects = _uiState.value.detectedObjects,
+                    latestSceneLabels = latestSceneLabels,
+                    visionPsyState = _uiState.value.visionPsyState
+                )
+                val elapsed = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1L)
+                val modelTag = if (_uiState.value.visionPsyState.isNativeMtmdAvailable &&
+                    _uiState.value.visionPsyState.isWeightsInstalled
+                ) {
+                    "VisionPsy-460M (Local)"
+                } else {
+                    "Local Vision AI (Offline)"
+                }
+                applyLocalResponse(response, elapsed, modelLabel = modelTag, intentLabel = "local_vision", userQuestion = question)
+            } catch (_: CancellationException) {
+                // Clean cancel
+            } finally {
+                if (activeAiJob === coroutineContext[Job]) activeAiJob = null
+                recomputeStatus()
+            }
+        }
+    }
+
+    private fun applyLocalResponse(
+        response: com.example.ai.EvaAiResponse,
+        elapsedMs: Long,
+        modelLabel: String,
+        intentLabel: String,
+        userQuestion: String
+    ) {
+        if (response.speech.isNotBlank()) {
+            if (conversationHistory.size >= EvaAiRepository.MAX_CONVERSATION_TURNS) {
+                conversationHistory.removeFirst()
+            }
+            conversationHistory.addLast(ConversationTurn(userQuestion, response.speech))
+        }
+        val lang = _uiState.value.settings.language
+        _uiState.update { st ->
+            st.copy(
+                detectedObjects = if (response.objects.isNotEmpty()) response.objects else st.detectedObjects,
+                caption = response.caption.ifBlank { response.speech },
+                explanation = response.explanation ?: response.speech,
+                ocrText = response.ocrText ?: st.ocrText,
+                safetyAlert = response.safetyAlert,
+                debugMetrics = st.debugMetrics.copy(
+                    lastStatus = "LOCAL OK",
+                    modelUsed = modelLabel,
+                    latencyMs = elapsedMs,
+                    firstTokenLatencyMs = elapsedMs,
+                    lastIntent = intentLabel,
+                    inferenceSource = response.inferenceSource
+                )
+            )
+        }
+        scheduleCaptionAutoFade()
+        if (response.speech.isNotBlank()) {
+            lastSpokenRaw = response.speech
+            if (_uiState.value.settings.voiceEnabled) {
+                ttsManager.speak(
+                    text = response.speech,
+                    language = lang,
+                    playAlertToneFirst = !response.safetyAlert.isNullOrBlank()
+                )
+            }
+        }
+    }
+
+    private fun handleCloudUnavailableFallback(question: String, wantedSearch: Boolean) {
+        val state = _uiState.value
+        val lang = state.settings.language
+        val msg = when {
+            state.settings.localOnlyMode -> {
+                if (lang == EvaLanguage.ENGLISH) {
+                    "Local-Only mode is on. Turn it off in Settings for internet search or cloud Q&A."
+                } else {
+                    "Abhi Local-Only mode chalu hai. Internet search ya cloud Q&A ke liye Settings mein ise band kijiye."
+                }
+            }
+            wantedSearch -> {
+                if (lang == EvaLanguage.ENGLISH) {
+                    "Internet search needs a Gemini API key. Add it anytime in swipe-up Settings."
+                } else {
+                    "Internet search ke liye Gemini API key chahiye. Swipe-up Settings mein add kar sakte hain."
+                }
+            }
+            else -> {
+                if (lang == EvaLanguage.ENGLISH) {
+                    "This question needs Gemini cloud AI. Add your optional API key in Settings, or ask me what's in front of the camera offline."
+                } else {
+                    "Is sawal ke liye Gemini cloud AI chahiye. Settings mein optional API key add kijiye, ya camera ke baare mein offline puchiye."
+                }
+            }
+        }
+        showCaptionWithFade(msg)
+        speakIfEnabled(msg, lang)
+    }
+
+    private fun executeLocalVoiceCommand(command: LocalVoiceCommand) {
         val state = _uiState.value
         val lang = state.settings.language
         val intentLabel = command::class.java.simpleName.lowercase(Locale.ROOT)
-        _uiState.update { it.copy(debugMetrics = it.debugMetrics.copy(lastIntent = intentLabel)) }
+        _uiState.update {
+            it.copy(
+                debugMetrics = it.debugMetrics.copy(
+                    lastIntent = intentLabel,
+                    inferenceSource = InferenceSource.LOCAL_MLKIT
+                )
+            )
+        }
 
         when (command) {
             is LocalVoiceCommand.Repeat -> {
                 val last = lastSpokenRaw
-                if (!last.isNullOrBlank()) {
-                    showCaptionWithFade(last)
-                    speakIfEnabled(last, lang)
-                } else {
-                    val msg = if (lang == EvaLanguage.ENGLISH) "Nothing to repeat yet." else "Abhi tak maine kuch nahi bola."
-                    showCaptionWithFade(msg)
-                    speakIfEnabled(msg, lang)
-                }
+                val msg = last ?: if (lang == EvaLanguage.ENGLISH) "Nothing to repeat yet." else "Abhi tak maine kuch nahi bola."
+                showCaptionWithFade(msg)
+                speakIfEnabled(msg, lang)
             }
 
             is LocalVoiceCommand.Stop -> {
                 activeAiJob?.cancel()
                 activeAiJob = null
                 stopLiveAudioSession(silent = true)
-                if (state.isLiveTranslateActive) {
-                    setLiveTranslateMode(enabled = false)
-                }
+                if (state.isLiveTranslateActive) setLiveTranslateMode(enabled = false)
+                _uiState.update { it.copy(pendingSensitiveAction = null) }
                 audioOutputBridge.stop()
                 audioInputBridge.cancelListening()
                 val msg = if (lang == EvaLanguage.ENGLISH) "Stopped." else "Theek hai, ruk gayi."
@@ -623,19 +1063,16 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 activeAiJob?.cancel()
                 activeAiJob = null
                 audioOutputBridge.stop()
-                val msg = if (lang == EvaLanguage.ENGLISH) "Auto-scan paused." else "Auto-scan rok diya hai."
-                _uiState.update { it.copy(isAutoScanPaused = true, isBatterySaverPaused = false) }
+                val msg = if (lang == EvaLanguage.ENGLISH) "Local scan paused." else "Local scan rok diya hai."
+                _uiState.update { it.copy(isAutoScanPaused = true) }
                 showCaptionWithFade(msg)
                 speakIfEnabled(msg, lang)
                 recomputeStatus()
             }
 
             is LocalVoiceCommand.ResumeScan -> {
-                lastSceneActivityAtMs = SystemClock.elapsedRealtime()
-                lastAnalyzedLuma = null
-                nextAllowedScanAtMs = 0L
-                val msg = if (lang == EvaLanguage.ENGLISH) "Auto-scan resumed." else "Auto-scan phir se shuru kar diya."
-                _uiState.update { it.copy(isAutoScanPaused = false, isBatterySaverPaused = false) }
+                val msg = if (lang == EvaLanguage.ENGLISH) "Local scan resumed." else "Local scan phir se shuru kar diya."
+                _uiState.update { it.copy(isAutoScanPaused = false) }
                 showCaptionWithFade(msg)
                 speakIfEnabled(msg, lang)
                 recomputeStatus()
@@ -654,15 +1091,11 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
 
             is LocalVoiceCommand.VoiceMuteToggle -> {
                 updateVoiceEnabled(!command.mute)
-                val msg = if (command.mute) {
-                    "Voice muted"
-                } else {
+                val msg = if (command.mute) "Voice muted" else {
                     if (lang == EvaLanguage.ENGLISH) "Voice is back on." else "Awaz phir se chalu ho gayi."
                 }
                 showCaptionWithFade(msg)
-                if (!command.mute) {
-                    audioOutputBridge.speak(msg, lang)
-                }
+                if (!command.mute) audioOutputBridge.speak(msg, lang)
             }
 
             is LocalVoiceCommand.LanguageChange -> {
@@ -676,49 +1109,83 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 speakIfEnabled(msg, command.language)
             }
 
-            is LocalVoiceCommand.LocalStatusQuery -> {
-                handleLocalStatusQuery(command.type)
-            }
-
-            is LocalVoiceCommand.MediaControl -> {
-                handleMediaControl(command.action)
-            }
-
-            is LocalVoiceCommand.TakeScreenshot -> {
-                captureAndSaveMedia(includeHudOverlay = true)
-            }
-
-            is LocalVoiceCommand.TakePhoto -> {
-                captureAndSaveMedia(includeHudOverlay = false)
-            }
-
-            is LocalVoiceCommand.LiveTranslateControl -> {
-                setLiveTranslateMode(
-                    enabled = command.enabled,
-                    sourceLang = command.sourceLang,
-                    targetLang = command.targetLang
-                )
-            }
-
+            is LocalVoiceCommand.LocalStatusQuery -> handleLocalStatusQuery(command.type)
+            is LocalVoiceCommand.MediaControl -> handleMediaControl(command.action)
+            is LocalVoiceCommand.TakeScreenshot -> captureAndSaveMedia(includeHudOverlay = true)
+            is LocalVoiceCommand.TakePhoto -> captureAndSaveMedia(includeHudOverlay = false)
+            is LocalVoiceCommand.LiveTranslateControl -> setLiveTranslateMode(command.enabled, command.sourceLang, command.targetLang)
             is LocalVoiceCommand.LiveAudioToggle -> {
-                if (command.enabled) {
-                    startLiveAudioSession()
+                if (command.enabled) startLiveAudioSession() else stopLiveAudioSession(silent = false)
+            }
+            is LocalVoiceCommand.RememberNote -> saveMemoryNote(command.noteText)
+            is LocalVoiceCommand.RecallNotes -> recallMemoryNotes()
+            is LocalVoiceCommand.Navigate -> launchGoogleMapsNavigation(command.destination)
+            is LocalVoiceCommand.OpenModelSetup -> openModelSetup()
+
+            is LocalVoiceCommand.RequestCall -> {
+                val prompt = if (lang == EvaLanguage.ENGLISH) {
+                    "Open dialer to call ${command.target}? Say Yes or tap Confirm."
                 } else {
-                    stopLiveAudioSession(silent = false)
+                    "${command.target} ko call karne ke liye dialer kholun? Haan boliye ya Confirm tap kijiye."
                 }
+                _uiState.update {
+                    it.copy(
+                        pendingSensitiveAction = PendingSensitiveAction(
+                            id = UUID.randomUUID().toString(),
+                            kind = "call",
+                            target = command.target,
+                            promptLabel = "Call ${command.target}?"
+                        )
+                    )
+                }
+                showCaptionWithFade(prompt, fadeAfterMs = 12_000L)
+                speakIfEnabled(prompt, lang)
             }
 
-            is LocalVoiceCommand.RememberNote -> {
-                saveMemoryNote(command.noteText)
+            is LocalVoiceCommand.RequestSms -> {
+                val prompt = if (lang == EvaLanguage.ENGLISH) {
+                    "Open SMS for ${command.target}? Say Yes or tap Confirm."
+                } else {
+                    "${command.target} ko message bhejne ke liye SMS app kholun? Haan boliye ya Confirm tap kijiye."
+                }
+                _uiState.update {
+                    it.copy(
+                        pendingSensitiveAction = PendingSensitiveAction(
+                            id = UUID.randomUUID().toString(),
+                            kind = "sms",
+                            target = command.target,
+                            body = command.message,
+                            promptLabel = "Message ${command.target}?"
+                        )
+                    )
+                }
+                showCaptionWithFade(prompt, fadeAfterMs = 12_000L)
+                speakIfEnabled(prompt, lang)
             }
 
-            is LocalVoiceCommand.RecallNotes -> {
-                recallMemoryNotes()
+            is LocalVoiceCommand.RequestShare -> {
+                val prompt = if (lang == EvaLanguage.ENGLISH) {
+                    "Share this text now? Say Yes or tap Confirm."
+                } else {
+                    "Ise share karun? Haan boliye ya Confirm tap kijiye."
+                }
+                _uiState.update {
+                    it.copy(
+                        pendingSensitiveAction = PendingSensitiveAction(
+                            id = UUID.randomUUID().toString(),
+                            kind = "share",
+                            target = "Share",
+                            body = command.content,
+                            promptLabel = "Share current text?"
+                        )
+                    )
+                }
+                showCaptionWithFade(prompt, fadeAfterMs = 12_000L)
+                speakIfEnabled(prompt, lang)
             }
 
-            is LocalVoiceCommand.Navigate -> {
-                launchGoogleMapsNavigation(command.destination)
-            }
+            is LocalVoiceCommand.ConfirmPendingAction -> confirmPendingSensitiveAction()
+            is LocalVoiceCommand.CancelPendingAction -> cancelPendingSensitiveAction()
         }
     }
 
@@ -744,17 +1211,11 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             LocalStatusType.WEATHER -> {
                 val w = state.weather
                 if (w != null) {
-                    if (lang == EvaLanguage.ENGLISH) {
-                        "It is ${w.tempC} degrees and ${w.condition}."
-                    } else {
-                        "Abhi mausam ${w.tempC} degree hai, ${w.condition}."
-                    }
+                    if (lang == EvaLanguage.ENGLISH) "It is ${w.tempC} degrees and ${w.condition}."
+                    else "Abhi mausam ${w.tempC} degree hai, ${w.condition}."
                 } else if (!state.permissions.locationGranted) {
-                    if (lang == EvaLanguage.ENGLISH) {
-                        "Location permission is off, so I cannot check local weather."
-                    } else {
-                        "Location permission band hai, isliye mausam nahi dekh paa rahi."
-                    }
+                    if (lang == EvaLanguage.ENGLISH) "Location permission is off, so I cannot check local weather."
+                    else "Location permission band hai, isliye mausam nahi dekh paa rahi."
                 } else {
                     viewModelScope.launch { refreshWeatherSilently() }
                     if (lang == EvaLanguage.ENGLISH) "Weather is updating right now." else "Mausam ki jankari update ho rahi hai."
@@ -852,11 +1313,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         val lang = _uiState.value.settings.language
         viewModelScope.launch {
             localRepository.addMemoryNote(noteText)
-            val msg = if (lang == EvaLanguage.ENGLISH) {
-                "Got it, I'll remember: $noteText"
-            } else {
-                "Theek hai, maine yaad rakh liya: $noteText"
-            }
+            val msg = if (lang == EvaLanguage.ENGLISH) "Got it, I'll remember: $noteText"
+            else "Theek hai, maine yaad rakh liya: $noteText"
             showCaptionWithFade(msg)
             speakIfEnabled(msg, lang)
         }
@@ -886,22 +1344,12 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         val navIntent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$encoded")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val launched = runCatching {
-            app.startActivity(navIntent)
-            true
-        }.getOrElse {
-            runCatching {
-                val webIntent = Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$encoded")
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                app.startActivity(webIntent)
-                true
-            }.getOrDefault(false)
-        }
-
+        val launched = launchVerifiedIntent(app, navIntent) || launchVerifiedIntent(
+            app,
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$encoded")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
         val msg = if (launched) {
             if (lang == EvaLanguage.ENGLISH) "Opening navigation to $destination." else "$destination ke liye navigation khol rahi hoon."
         } else {
@@ -924,6 +1372,10 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (enabled) {
+            if (state.settings.localOnlyMode || !state.hasApiKey) {
+                handleCloudUnavailableFallback("live translate", wantedSearch = false)
+                return
+            }
             stopLiveAudioSession(silent = true)
             _uiState.update {
                 it.copy(
@@ -935,11 +1387,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             }
             val localeTag = EvaVoiceCommandParser.languageToLocaleTag(src)
             speechManager.setContinuousCaptureMode(true, localeTag)
-            val msg = if (state.settings.language == EvaLanguage.ENGLISH) {
-                "Live translate on: $src to $dst."
-            } else {
-                "Live translate chalu: $src se $dst."
-            }
+            val msg = if (state.settings.language == EvaLanguage.ENGLISH) "Live translate on: $src to $dst."
+            else "Live translate chalu: $src se $dst."
             showCaptionWithFade(msg)
             speakIfEnabled(msg, state.settings.language)
         } else {
@@ -951,11 +1400,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     liveTranslateTargetText = null
                 )
             }
-            val msg = if (state.settings.language == EvaLanguage.ENGLISH) {
-                "Live translate off."
-            } else {
-                "Live translate band kar diya."
-            }
+            val msg = if (state.settings.language == EvaLanguage.ENGLISH) "Live translate off." else "Live translate band kar diya."
             showCaptionWithFade(msg)
             speakIfEnabled(msg, state.settings.language)
             recomputeStatus()
@@ -965,12 +1410,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     private fun handleLiveTranslateUtterance(utterance: String) {
         val state = _uiState.value
         activeAiJob?.cancel()
-        _uiState.update {
-            it.copy(
-                status = EvaScanStatus.THINKING,
-                liveTranslateSourceText = utterance
-            )
-        }
+        _uiState.update { it.copy(status = EvaScanStatus.THINKING, liveTranslateSourceText = utterance) }
 
         activeAiJob = viewModelScope.launch {
             val startedAt = SystemClock.elapsedRealtime()
@@ -994,7 +1434,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                                     lastStatus = "OK 200",
                                     modelUsed = outcome.modelUsed,
                                     latencyMs = outcome.latencyMs,
-                                    lastIntent = "live_translate"
+                                    lastIntent = "live_translate",
+                                    inferenceSource = InferenceSource.CLOUD_GEMINI
                                 )
                             )
                         }
@@ -1006,7 +1447,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     },
                     onFailure = { err ->
                         val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
-                        onAiFailure(err, isVoiceAnswer = true, elapsedMs = elapsed)
+                        onAiFailure(err, elapsedMs = elapsed)
                     }
                 )
             } catch (_: CancellationException) {
@@ -1018,24 +1459,18 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /**
-     * Starts real-time Gemini Live Audio-to-Audio conversation using the latest discovered
-     * bidiGenerateContent model. Automatically falls back to normal voice pipeline if unavailable.
-     */
     fun startLiveAudioSession() {
         val state = _uiState.value
         val apiKey = apiKeyStore.getApiKey()?.trim().orEmpty()
-        if (apiKey.isEmpty() || !state.permissions.audioGranted) {
-            showCaptionWithFade("Mic and API key required for Live Audio")
+        if (state.settings.localOnlyMode || apiKey.isEmpty() || !state.permissions.audioGranted) {
+            showCaptionWithFade("Optional Live Audio needs Mic + Gemini API key (and Local-Only off)")
             return
         }
 
         activeAiJob?.cancel()
         activeAiJob = null
         ttsManager.stop()
-        if (state.isLiveTranslateActive) {
-            speechManager.setContinuousCaptureMode(false, null)
-        }
+        if (state.isLiveTranslateActive) speechManager.setContinuousCaptureMode(false, null)
         _uiState.update {
             it.copy(
                 isLiveTranslateActive = false,
@@ -1048,9 +1483,9 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             val liveModel = aiRepository.resolveLatestLiveAudioModel()
             if (liveModel.isNullOrBlank()) {
                 val msg = if (state.settings.language == EvaLanguage.ENGLISH) {
-                    "Live audio model unavailable; using fast voice mode."
+                    "Live audio model unavailable; using local voice mode."
                 } else {
-                    "Live audio model nahi mila, normal voice mode chalu hai."
+                    "Live audio model nahi mila, local voice mode chalu hai."
                 }
                 showCaptionWithFade(msg)
                 speakIfEnabled(msg, state.settings.language)
@@ -1058,9 +1493,7 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            // Pause SpeechRecognizer so Gemini Live has exclusive AudioRecord access
             speechManager.setExternalAudioCaptureActive(true)
-
             val initialFrame = cameraBridge.awaitFreshFrame(maxAgeMs = 800L, timeoutMs = 300L)?.jpegBytes
             aiRepository.liveVoiceClient.startAudioToAudioSession(
                 apiKey = apiKey,
@@ -1079,7 +1512,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                                 debugMetrics = it.debugMetrics.copy(
                                     lastStatus = "LIVE OK",
                                     modelUsed = modelName,
-                                    lastIntent = "live_audio"
+                                    lastIntent = "live_audio",
+                                    inferenceSource = InferenceSource.CLOUD_GEMINI
                                 )
                             )
                         }
@@ -1119,7 +1553,6 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     }
 
                     override fun onError(error: Throwable) {
-                        EvaLogger.warn("LIVE_AUDIO", "fallback_to_rest_tts", throwable = error)
                         stopLiveAudioSession(silent = true)
                         val (realErr, _) = EvaAiErrorClassifier.toFriendlyMessage(error, _uiState.value.settings.language)
                         showCaptionWithFade("Live fallback: $realErr")
@@ -1169,18 +1602,17 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Routes any non-local or ambiguous voice transcript through ONE Gemini call returning JSON {intent, args, speech, ...}.
+     * On-demand Gemini Cloud query — invoked ONLY when LocalFirstAiRouter determines
+     * live web search, complex reasoning, math, or foreign translation is genuinely required.
      */
-    private fun routeCommandThroughGemini(transcript: String) {
+    private fun routeCommandThroughGemini(transcript: String, enableGoogleSearch: Boolean) {
         val state = _uiState.value
         activeAiJob?.cancel()
         audioOutputBridge.stop()
-        lastSceneActivityAtMs = SystemClock.elapsedRealtime()
         _uiState.update {
             it.copy(
-                isBatterySaverPaused = false,
                 status = EvaScanStatus.THINKING,
-                caption = transcript.take(64)
+                caption = if (enableGoogleSearch) "Searching web via Gemini..." else transcript.take(64)
             )
         }
 
@@ -1192,7 +1624,17 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
         activeAiJob = viewModelScope.launch {
             val startedAt = SystemClock.elapsedRealtime()
             try {
-                val capturedFrame = cameraBridge.awaitFreshFrame(maxAgeMs = 500L, timeoutMs = 350L)
+                // Attach camera frame only if user refers to visual context ("this", "ye", "is", "car", "sign", etc.)
+                val lower = transcript.lowercase(Locale.ROOT)
+                val needsFrame = lower.contains("this") || lower.contains("ye ") || lower.contains("yeh ") ||
+                    lower.contains("is ") || lower.contains("ise") || lower.contains("sign") ||
+                    lower.contains("car") || lower.contains("product") || lower.contains("bottle") ||
+                    lower.contains("translate") || lower.contains("front") || lower.contains("saamne")
+                val capturedFrame = if (needsFrame) {
+                    cameraBridge.awaitFreshFrame(maxAgeMs = 500L, timeoutMs = 350L)
+                } else {
+                    null
+                }
                 val result = aiRepository.routeAndAnswerVoiceCommand(
                     transcript = transcript,
                     jpegBytes = capturedFrame?.jpegBytes,
@@ -1200,11 +1642,12 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     translateSource = srcLang,
                     translateTarget = dstLang,
                     history = historySnapshot,
+                    enableGoogleSearch = enableGoogleSearch,
                     onChunk = null
                 )
                 result.fold(
                     onSuccess = { outcome ->
-                        handleGeminiRoutedOutcome(
+                        onCloudSuccess(
                             outcome = outcome,
                             frameWidth = capturedFrame?.width ?: _uiState.value.frameWidth,
                             frameHeight = capturedFrame?.height ?: _uiState.value.frameHeight,
@@ -1213,259 +1656,39 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                     },
                     onFailure = { err ->
                         val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
-                        onAiFailure(err, isVoiceAnswer = true, elapsedMs = elapsed)
+                        // Offline graceful fallback: if real network offline & camera frame available, try local vision!
+                        if (EvaAiErrorClassifier.isRealNetworkOffline(err) && capturedFrame != null) {
+                            val localFallback = localVisionEngine.answerVisualQuestionLocally(
+                                frame = capturedFrame,
+                                question = transcript,
+                                language = language,
+                                trackedObjects = _uiState.value.detectedObjects,
+                                latestSceneLabels = latestSceneLabels,
+                                visionPsyState = _uiState.value.visionPsyState
+                            )
+                            _uiState.update { it.copy(isApiOnline = false) }
+                            applyLocalResponse(localFallback, elapsed, "Offline Fallback Vision", "offline_fallback", transcript)
+                        } else {
+                            onAiFailure(err, elapsedMs = elapsed)
+                        }
                     }
                 )
             } catch (_: CancellationException) {
-                // Superseded cleanly
+                // Clean cancellation
             } finally {
-                if (activeAiJob === coroutineContext[Job]) {
-                    activeAiJob = null
-                }
+                if (activeAiJob === coroutineContext[Job]) activeAiJob = null
                 recomputeStatus()
             }
         }
     }
 
-    private fun handleGeminiRoutedOutcome(
+    private fun onCloudSuccess(
         outcome: EvaVisionCallOutcome,
         frameWidth: Int,
         frameHeight: Int,
         userQuestion: String
     ) {
-        val resp = outcome.response
-        val intent = resp.intent.orEmpty().lowercase(Locale.ROOT)
-        val args = resp.args
-
-        _uiState.update {
-            it.copy(
-                isApiOnline = true,
-                debugMetrics = it.debugMetrics.copy(
-                    lastStatus = "OK 200",
-                    modelUsed = outcome.modelUsed,
-                    latencyMs = outcome.latencyMs,
-                    firstTokenLatencyMs = outcome.firstTokenLatencyMs,
-                    lastIntent = intent.ifBlank { "ask_anything" }
-                )
-            )
-        }
-
-        // Dispatch device-level intents returned by Gemini intent classifier
-        when (intent) {
-            "take_screenshot" -> {
-                captureAndSaveMedia(includeHudOverlay = true)
-                return
-            }
-            "take_photo" -> {
-                captureAndSaveMedia(includeHudOverlay = false)
-                return
-            }
-            "remember_this" -> {
-                val note = args["note"]?.takeIf { it.isNotBlank() } ?: userQuestion
-                saveMemoryNote(note)
-                return
-            }
-            "recall" -> {
-                recallMemoryNotes()
-                return
-            }
-            "navigate" -> {
-                val dest = args["destination"]?.takeIf { it.isNotBlank() } ?: userQuestion
-                launchGoogleMapsNavigation(dest)
-                return
-            }
-            "local_status" -> {
-                val q = when (args["query"]?.lowercase(Locale.ROOT)) {
-                    "date" -> LocalStatusType.DATE
-                    "battery" -> LocalStatusType.BATTERY
-                    "weather" -> LocalStatusType.WEATHER
-                    else -> LocalStatusType.TIME
-                }
-                handleLocalStatusQuery(q)
-                return
-            }
-            "media_control" -> {
-                val act = when (args["action"]?.lowercase(Locale.ROOT)) {
-                    "next" -> MediaControlAction.NEXT
-                    "previous" -> MediaControlAction.PREVIOUS
-                    "volume_up" -> MediaControlAction.VOLUME_UP
-                    "volume_down" -> MediaControlAction.VOLUME_DOWN
-                    else -> MediaControlAction.PLAY_PAUSE
-                }
-                handleMediaControl(act)
-                return
-            }
-            "live_translate" -> {
-                val enable = args["enabled"]?.equals("false", ignoreCase = true) != true
-                setLiveTranslateMode(
-                    enabled = enable,
-                    sourceLang = args["source_language"],
-                    targetLang = args["target_language"]
-                )
-                return
-            }
-            "hud_control" -> {
-                when (args["action"]?.lowercase(Locale.ROOT)) {
-                    "repeat" -> executeLocalVoiceCommand(LocalVoiceCommand.Repeat, userQuestion)
-                    "stop" -> executeLocalVoiceCommand(LocalVoiceCommand.Stop, userQuestion)
-                    "pause_scan" -> executeLocalVoiceCommand(LocalVoiceCommand.PauseScan, userQuestion)
-                    "resume_scan" -> executeLocalVoiceCommand(LocalVoiceCommand.ResumeScan, userQuestion)
-                    "boxes_on" -> executeLocalVoiceCommand(LocalVoiceCommand.BoxesToggle(true), userQuestion)
-                    "boxes_off" -> executeLocalVoiceCommand(LocalVoiceCommand.BoxesToggle(false), userQuestion)
-                    "mute" -> executeLocalVoiceCommand(LocalVoiceCommand.VoiceMuteToggle(true), userQuestion)
-                    "unmute" -> executeLocalVoiceCommand(LocalVoiceCommand.VoiceMuteToggle(false), userQuestion)
-                    "live_audio_on" -> executeLocalVoiceCommand(LocalVoiceCommand.LiveAudioToggle(true), userQuestion)
-                    "live_audio_off" -> executeLocalVoiceCommand(LocalVoiceCommand.LiveAudioToggle(false), userQuestion)
-                    "set_language" -> {
-                        val target = EvaLanguage.fromStorageKey(args["language"])
-                        executeLocalVoiceCommand(LocalVoiceCommand.LanguageChange(target), userQuestion)
-                    }
-                    else -> onAiSuccess(outcome, frameWidth, frameHeight, isVoiceAnswer = true, userQuestion = userQuestion)
-                }
-                return
-            }
-        }
-
-        // Standard vision / OCR / translate_view / ask_anything answer
-        onAiSuccess(
-            outcome = outcome,
-            frameWidth = frameWidth,
-            frameHeight = frameHeight,
-            isVoiceAnswer = true,
-            userQuestion = userQuestion
-        )
-    }
-
-    private fun startAutoScanLoop() {
-        autoScanLoopJob?.cancel()
-        autoScanLoopJob = viewModelScope.launch {
-            var waitedMs = 0L
-            while (isActive && frameHolder.snapshotLatestFrame() == null && waitedMs < 3_000L) {
-                delay(200L)
-                waitedMs += 200L
-            }
-
-            while (isActive) {
-                val intervalMs = _uiState.value.settings.scanSpeed.intervalMs
-                runCatching {
-                    maybeRunAutoScanCycle()
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    EvaLogger.warn("SCAN", "loop_cycle_error", throwable = err)
-                }
-                val delayMs = if (frameHolder.snapshotLatestFrame() == null) 350L else intervalMs
-                delay(delayMs)
-            }
-        }
-    }
-
-    private suspend fun maybeRunAutoScanCycle() {
-        val state = _uiState.value
-        if (!isForeground || !state.hasApiKey || !state.permissions.cameraGranted) return
-        if (state.isAutoScanPaused || state.isSettingsSheetOpen || state.isLiveTranslateActive || state.isLiveAudioActive) return
-        if (activeAiJob?.isActive == true) return
-
-        val now = SystemClock.elapsedRealtime()
-        if (now < nextAllowedScanAtMs) return
-
-        val frame = frameHolder.snapshotLatestFrame() ?: return
-        val sceneDiff = CameraFrameHolder.computeSceneDifference(lastAnalyzedLuma, frame.lumaFingerprint)
-        val isStationary = lastAnalyzedLuma != null && sceneDiff < CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD
-
-        if (state.isBatterySaverPaused) {
-            if (sceneDiff >= CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD * 1.4f) {
-                lastSceneActivityAtMs = now
-                lastStationaryScanAtMs = now
-                _uiState.update { it.copy(isBatterySaverPaused = false) }
-            } else {
-                return
-            }
-        } else if (isStationary) {
-            if ((now - lastSceneActivityAtMs) >= BATTERY_SAVER_IDLE_MS) {
-                val msg = when (state.settings.language) {
-                    EvaLanguage.ENGLISH -> "Battery saver paused — move or speak"
-                    EvaLanguage.HINDI -> "बैटरी सेवर चालू"
-                    EvaLanguage.HINGLISH -> "Battery saver paused"
-                }
-                _uiState.update {
-                    it.copy(
-                        isBatterySaverPaused = true,
-                        status = EvaScanStatus.BATTERY_SAVER
-                    )
-                }
-                showCaptionWithFade(msg)
-                EvaLogger.info("SCAN", "battery_saver_paused")
-                return
-            }
-            val timeSinceLastScan = now - lastStationaryScanAtMs
-            if (timeSinceLastScan < STATIONARY_SCAN_INTERVAL_MS) {
-                return
-            }
-        }
-
-        if (!isStationary) {
-            lastSceneActivityAtMs = now
-        }
-        lastStationaryScanAtMs = now
-
-        _uiState.update {
-            it.copy(
-                debugMetrics = it.debugMetrics.copy(lastStatus = "SCANNING", isStreaming = true)
-            )
-        }
-        val language = state.settings.language
-        val startedAt = SystemClock.elapsedRealtime()
-
-        val job = viewModelScope.launch {
-            try {
-                val result = aiRepository.analyzeAutoScan(
-                    jpegBytes = frame.jpegBytes,
-                    language = language,
-                    lastSpokenSentence = lastSpokenRaw,
-                    isManualTest = false,
-                    onChunk = null
-                )
-                result.fold(
-                    onSuccess = { outcome ->
-                        lastAnalyzedLuma = frame.lumaFingerprint
-                        onAiSuccess(
-                            outcome = outcome,
-                            frameWidth = frame.width,
-                            frameHeight = frame.height,
-                            isVoiceAnswer = false,
-                            userQuestion = null
-                        )
-                    },
-                    onFailure = { err ->
-                        val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
-                        onAiFailure(err, isVoiceAnswer = false, elapsedMs = elapsed)
-                    }
-                )
-            } catch (_: CancellationException) {
-                // Cancelled cleanly
-            } finally {
-                if (activeAiJob === coroutineContext[Job]) {
-                    activeAiJob = null
-                }
-                recomputeStatus()
-            }
-        }
-        activeAiJob = job
-        job.join()
-    }
-
-    private fun onAiSuccess(
-        outcome: EvaVisionCallOutcome,
-        frameWidth: Int,
-        frameHeight: Int,
-        isVoiceAnswer: Boolean,
-        userQuestion: String?
-    ) {
         val response = outcome.response
-        consecutiveErrorCount = 0
-        nextAllowedScanAtMs = 0L
-        lastAnnouncedErrorKey = null
-
         val safety = response.safetyAlert
         val effectiveSpeech = when {
             !safety.isNullOrBlank() && response.speech.isBlank() -> safety
@@ -1474,102 +1697,66 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
             else -> response.speech
         }
 
-        if (isVoiceAnswer && !userQuestion.isNullOrBlank() && effectiveSpeech.isNotBlank()) {
+        if (effectiveSpeech.isNotBlank()) {
             if (conversationHistory.size >= EvaAiRepository.MAX_CONVERSATION_TURNS) {
                 conversationHistory.removeFirst()
             }
-            conversationHistory.addLast(
-                ConversationTurn(
-                    userText = userQuestion,
-                    assistantSpeech = effectiveSpeech
-                )
-            )
+            conversationHistory.addLast(ConversationTurn(userQuestion, effectiveSpeech))
         }
 
-        val now = SystemClock.elapsedRealtime()
+        val sourceSuffix = if (response.groundingSources.isNotEmpty()) {
+            " [${response.groundingSources.first().take(24)}]"
+        } else {
+            ""
+        }
+
         _uiState.update { state ->
-            val isSceneStationary = lastAnalyzedLuma != null &&
-                frameHolder.snapshotLatestFrame()?.let {
-                    CameraFrameHolder.computeSceneDifference(lastAnalyzedLuma, it.lumaFingerprint) < CameraFrameHolder.SCENE_CHANGE_MAD_THRESHOLD
-                } ?: true
-
-            val keepPreviousBoxes = response.objects.isEmpty() &&
-                !isVoiceAnswer &&
-                state.detectedObjects.isNotEmpty() &&
-                (isSceneStationary || (now - lastObjectsUpdatedAtMs) < MIN_BOX_RETENTION_MS)
-
-            val nextObjects = if (keepPreviousBoxes) state.detectedObjects else response.objects
-            if (response.objects.isNotEmpty()) {
-                lastObjectsUpdatedAtMs = now
-            }
-
-            val nextCaption = when {
+            val nextCaption = (when {
                 !response.ocrTranslation.isNullOrBlank() -> response.ocrTranslation
                 response.caption.isNotBlank() -> response.caption
                 effectiveSpeech.isNotBlank() -> effectiveSpeech
                 else -> state.caption
-            }
+            }) + sourceSuffix
 
             state.copy(
                 isApiOnline = true,
-                detectedObjects = nextObjects,
-                frameWidth = if (keepPreviousBoxes && state.frameWidth > 0) state.frameWidth else frameWidth,
-                frameHeight = if (keepPreviousBoxes && state.frameHeight > 0) state.frameHeight else frameHeight,
+                detectedObjects = if (response.objects.isNotEmpty()) response.objects else state.detectedObjects,
+                frameWidth = if (frameWidth > 0) frameWidth else state.frameWidth,
+                frameHeight = if (frameHeight > 0) frameHeight else state.frameHeight,
                 caption = nextCaption,
-                explanation = response.explanation ?: state.explanation,
-                ocrText = response.ocrText ?: (if (isSceneStationary) state.ocrText else null),
-                ocrTranslation = response.ocrTranslation ?: (if (isSceneStationary) state.ocrTranslation else null),
+                explanation = response.explanation ?: effectiveSpeech,
+                ocrText = response.ocrText ?: state.ocrText,
+                ocrTranslation = response.ocrTranslation ?: state.ocrTranslation,
                 safetyAlert = safety,
                 apiKeyError = null,
                 debugMetrics = state.debugMetrics.copy(
-                    lastStatus = "OK 200",
+                    lastStatus = "CLOUD OK",
                     modelUsed = outcome.modelUsed,
                     latencyMs = outcome.latencyMs,
                     firstTokenLatencyMs = outcome.firstTokenLatencyMs,
-                    objectCount = nextObjects.size,
-                    hardwareSource = cameraBridge.sourceName,
-                    isStreaming = true,
-                    lastIntent = response.intent ?: if (isVoiceAnswer) "voice_qa" else "auto_scan"
+                    lastIntent = response.intent ?: "cloud_qa",
+                    inferenceSource = response.inferenceSource
                 )
             )
         }
-
         scheduleCaptionAutoFade()
 
         val state = _uiState.value
-        val normalizedSpeech = normalizeSpeechForDedup(effectiveSpeech)
-        val shouldSpeak = state.settings.voiceEnabled &&
-            effectiveSpeech.isNotBlank() &&
-            (isVoiceAnswer || !safety.isNullOrBlank() || normalizedSpeech != lastSpokenNormalized)
-
-        if (shouldSpeak) {
-            lastSpokenNormalized = normalizedSpeech
+        if (state.settings.voiceEnabled && effectiveSpeech.isNotBlank()) {
             lastSpokenRaw = effectiveSpeech
-            runCatching {
-                ttsManager.speak(
-                    text = effectiveSpeech,
-                    language = state.settings.language,
-                    playAlertToneFirst = !safety.isNullOrBlank()
-                )
-            }.onFailure { err ->
-                EvaLogger.warn("TTS", "non_blocking_tts_error", throwable = err)
-            }
-        } else if (!safety.isNullOrBlank()) {
-            runCatching { ttsManager.playSafetyAlertTone() }
+            ttsManager.speak(
+                text = effectiveSpeech,
+                language = state.settings.language,
+                playAlertToneFirst = !safety.isNullOrBlank()
+            )
         }
     }
 
-    private fun onAiFailure(throwable: Throwable, isVoiceAnswer: Boolean, elapsedMs: Long) {
-        consecutiveErrorCount = (consecutiveErrorCount + 1).coerceAtMost(5)
-        val backoffMs = (BASE_ERROR_BACKOFF_MS * (1L shl (consecutiveErrorCount - 1)))
-            .coerceAtMost(MAX_ERROR_BACKOFF_MS)
-        nextAllowedScanAtMs = SystemClock.elapsedRealtime() + backoffMs
-
+    private fun onAiFailure(throwable: Throwable, elapsedMs: Long) {
         val language = _uiState.value.settings.language
         val (realScreenError, spoken) = EvaAiErrorClassifier.toFriendlyMessage(throwable, language)
         val statusLabel = EvaAiErrorClassifier.extractHttpStatusLabel(throwable)
         val isRealOffline = EvaAiErrorClassifier.isRealNetworkOffline(throwable)
-        val errorKey = statusLabel + ":" + realScreenError
 
         _uiState.update { state ->
             state.copy(
@@ -1579,18 +1766,13 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 apiKeyError = if (EvaAiErrorClassifier.isKeyOrAuthError(throwable)) realScreenError else state.apiKeyError,
                 debugMetrics = state.debugMetrics.copy(
                     lastStatus = statusLabel,
-                    latencyMs = elapsedMs,
-                    objectCount = 0
+                    latencyMs = elapsedMs
                 )
             )
         }
         scheduleCaptionAutoFade(delayMs = CAPTION_FADE_MS)
-
-        if (isVoiceAnswer || lastAnnouncedErrorKey != errorKey) {
-            lastAnnouncedErrorKey = errorKey
-            if (_uiState.value.settings.voiceEnabled) {
-                runCatching { ttsManager.speak(text = spoken, language = language) }
-            }
+        if (_uiState.value.settings.voiceEnabled) {
+            runCatching { ttsManager.speak(text = spoken, language = language) }
         }
     }
 
@@ -1625,7 +1807,6 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     private fun recomputeStatus() {
         _uiState.update { state ->
             val nextStatus = when {
-                !state.hasApiKey -> EvaScanStatus.NEEDS_KEY
                 !state.permissions.cameraGranted -> EvaScanStatus.NEEDS_PERMISSION
                 state.isLiveAudioActive -> EvaScanStatus.LIVE_AUDIO
                 state.isListening -> EvaScanStatus.LISTENING
@@ -1633,10 +1814,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 state.isSpeaking -> EvaScanStatus.SPEAKING
                 state.isLiveTranslateActive -> EvaScanStatus.LIVE_TRANSLATE
                 state.isAutoScanPaused -> EvaScanStatus.PAUSED
-                state.isBatterySaverPaused -> EvaScanStatus.BATTERY_SAVER
-                !state.isApiOnline -> EvaScanStatus.OFFLINE
-                state.debugMetrics.lastStatus.startsWith("ERR") || state.debugMetrics.lastStatus == "BAD JSON" -> EvaScanStatus.ERROR
-                else -> EvaScanStatus.SCANNING
+                state.hardwareProfile.isPowerSaveMode -> EvaScanStatus.BATTERY_SAVER
+                else -> EvaScanStatus.LOCAL_ACTIVE
             }
             state.copy(status = nextStatus)
         }
@@ -1644,11 +1823,12 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
-        autoScanLoopJob?.cancel()
         activeAiJob?.cancel()
         captionFadeJob?.cancel()
         liveFrameFeedJob?.cancel()
         aiRepository.liveVoiceClient.stopSession()
+        localObjectDetector.close()
+        localOcrEngine.close()
         networkMonitor.stop()
         audioInputBridge.destroy()
         audioOutputBridge.shutdown()
@@ -1656,13 +1836,8 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     companion object {
-        const val BATTERY_SAVER_IDLE_MS = 60_000L
-        const val STATIONARY_SCAN_INTERVAL_MS = 9_000L
-        const val MIN_BOX_RETENTION_MS = 4_000L
         const val CAPTION_FADE_MS = 6_000L
         private const val WEATHER_REFRESH_INTERVAL_MS = 15 * 60_000L
-        private const val BASE_ERROR_BACKOFF_MS = 3_000L
-        private const val MAX_ERROR_BACKOFF_MS = 16_000L
 
         internal fun formatClockNow(): String =
             SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
@@ -1677,8 +1852,5 @@ class EvaHudViewModel(application: Application) : AndroidViewModel(application) 
                 if (pct in 0..100) pct else 100
             }.getOrDefault(100)
         }
-
-        internal fun normalizeSpeechForDedup(text: String): String =
-            text.trim().lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").replace(Regex("\\s+"), " ")
     }
 }
